@@ -65,6 +65,10 @@ if (typeof window === 'undefined') {
   });
 } else {
   (() => {
+    // Skip service worker registration inside native Tauri Windows desktop WebView
+    if (window.__TAURI_INTERNALS__ || window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost') {
+      return;
+    }
     if ('serviceWorker' in navigator) {
       const scriptUrl = window.document.currentScript
         ? window.document.currentScript.src
