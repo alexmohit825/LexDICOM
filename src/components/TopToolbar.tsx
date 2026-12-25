@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
+  ChevronDown,
   Circle,
   Compass,
   Crosshair,
@@ -14,18 +15,19 @@ import {
   FolderUp,
   Grid2x2,
   Hand,
+  Image as ImageIcon,
   Layers,
   Link2,
   LocateFixed,
   Maximize2,
-  Play,
+  MoreHorizontal,
   Pause,
+  Play,
   RotateCcw,
   RotateCw,
   Ruler,
   Save,
   Scale,
-  ShieldCheck,
   Sliders,
   Sparkles,
   SunMedium,
@@ -76,14 +78,16 @@ const SPINE_LEVELS = [
 ];
 
 export const WL_PRESETS = [
-  { key: '0', label: 'Auto Slice (0)', wc: -99999, ww: -99999 },
-  { key: '1', label: '1 · CT Spine Bone (1800 / 400)', wc: 400, ww: 1800 },
-  { key: '2', label: '2 · CT Soft Tissue (350 / 50)', wc: 50, ww: 350 },
-  { key: '3', label: '3 · CT Brain (80 / 40)', wc: 40, ww: 80 },
-  { key: '4', label: '4 · CT Angio (600 / 200)', wc: 200, ww: 600 },
-  { key: '5', label: '5 · CT Lung (1500 / -600)', wc: -600, ww: 1500 },
-  { key: '6', label: '6 · MR Spine T2 (900 / 450)', wc: 450, ww: 900 },
+  { key: '0', label: 'Default (0)', wc: -99999, ww: -99999 },
+  { key: '1', label: '1 · Bone (1800 / 400)', wc: 400, ww: 1800 },
+  { key: '2', label: '2 · Soft Tissue (350 / 50)', wc: 50, ww: 350 },
+  { key: '3', label: '3 · Brain (80 / 40)', wc: 40, ww: 80 },
+  { key: '4', label: '4 · Angio (600 / 200)', wc: 200, ww: 600 },
+  { key: '5', label: '5 · Lung (1500 / -600)', wc: -600, ww: 1500 },
+  { key: '6', label: '6 · MR Spine (900 / 450)', wc: 450, ww: 900 },
 ];
+
+type FlyoutKey = 'measure' | 'transform' | 'more' | null;
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
   bindings,
@@ -120,6 +124,20 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   installPromptAvailable,
   onInstallPwa,
 }) => {
+  const [openFlyout, setOpenFlyout] = useState<FlyoutKey>(null);
+  const chromeRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!openFlyout) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (chromeRef.current && !chromeRef.current.contains(e.target as Node)) {
+        setOpenFlyout(null);
+      }
+    };
+    window.addEventListener('mousedown', onDocDown);
+    return () => window.removeEventListener('mousedown', onDocDown);
+  }, [openFlyout]);
+
   const getMouseBadges = (tool: ToolMode): string[] => {
     const out: string[] = [];
     if (bindings.left === tool) out.push('L');
@@ -141,7 +159,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         key={tool}
         type="button"
         className={`tool-btn ${active ? 'active' : ''}`}
-        title={`${label}${shortcut ? ` (${shortcut})` : ''} — Left/Middle/Right-click to bind to that mouse button`}
+        title={`${label}${shortcut ? ` (${shortcut})` : ''} — Left/Middle/Right-click to bind mouse button`}
         onClick={() => onBindTool(tool, 0)}
         onAuxClick={(e) => {
           if (e.button === 1) {
@@ -169,13 +187,17 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
     );
   };
 
+  const isMeasureActive = (['length', 'angle', 'cobb', 'ellipse', 'probe', 'cursor3d'] as ToolMode[]).includes(
+    bindings.left
+  );
+
   return (
-    <header className="top-chrome">
+    <header ref={chromeRef} className="top-chrome">
       <div className="radiant-toolbar">
-        {/* Group 1: Chaotic Folder / ZIP Ingestion & Multi-Panel Grid */}
+        {/* Group 1: Minimal Brand, Open, Grid & Sync */}
         <div className="toolbar-group">
-          <div className="brand-mark" title="LexDICOM — Local-First Medicolegal DICOM Workstation">
-            <Layers size={18} className="brand-icon" />
+          <div className="brand-mark" title="LexDICOM">
+            <Layers size={17} className="brand-icon" />
             <span className="brand-name">LexDICOM</span>
           </div>
 
@@ -183,29 +205,19 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className="tool-btn primary-ingest"
             onClick={onOpenFolder}
-            title="Recursively scan an entire unsorted legal-firm DICOM folder"
+            title="Open DICOM Folder"
           >
             <FolderOpen size={15} />
-            <span className="tool-label">Open Folder</span>
+            <span className="tool-label">Open</span>
           </button>
 
           <button
             type="button"
             className="tool-btn"
             onClick={onOpenFiles}
-            title="Open DICOM files or PowerShare/Ambra .zip archives"
+            title="Open DICOM Files or .ZIP Archive"
           >
-            <span className="tool-label">+ Files/ZIP</span>
-          </button>
-
-          <button
-            type="button"
-            className="tool-btn subtle"
-            onClick={onLoadSampleCase}
-            title="Load built-in Multi-Timepoint Lumbar MRI + Standing Spine X-Ray verification case"
-          >
-            <Sparkles size={14} />
-            <span className="tool-label">Sample</span>
+            <span className="tool-label">+ Files</span>
           </button>
 
           <div className="toolbar-divider" />
@@ -218,7 +230,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 type="button"
                 className={`mini-pill ${gridLayout === g ? 'selected' : ''}`}
                 onClick={() => onChangeGridLayout(g)}
-                title={`Switch panel grid to ${g}`}
+                title={`Grid ${g}`}
               >
                 {g}
               </button>
@@ -229,46 +241,33 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className={`tool-btn ${syncEnabled ? 'active' : ''}`}
             onClick={onToggleSync}
-            title="Synchronize longitudinal slice scrolling across matching planes"
+            title="Synchronize Series Scrolling"
           >
             <Link2 size={14} />
-            <span className="tool-label">Sync</span>
           </button>
 
           <button
             type="button"
             className={`tool-btn ${exhibit.showScoutLines ? 'active' : ''}`}
             onClick={() => onChangeExhibit({ showScoutLines: !exhibit.showScoutLines })}
-            title="Toggle 3D Sagittal ↔ Axial Scout Cross-Reference Lines"
+            title="Reference / Scout Lines"
           >
             <Crosshair size={14} />
-            <span className="tool-label">Scout</span>
-          </button>
-
-          <button
-            type="button"
-            className={`tool-btn ${showTextOverlay ? 'active' : ''}`}
-            onClick={onToggleTextOverlay}
-            title="Toggle DICOM Overlays & A/P/L/R/H/F Orientation Markers (A)"
-          >
-            <Eye size={14} />
-            <span className="tool-label">A</span>
           </button>
         </div>
 
-        {/* Group 2: RadiAnt Mouse-Mapped Tools, Orientation, Presets & Calipers */}
+        {/* Group 2: RadiAnt Core Mouse Tools + Compact Flyouts */}
         <div className="toolbar-group">
           {renderToolBtn('stackScroll', 'Browse', <Layers size={14} />, 'B')}
           {renderToolBtn('windowLevel', 'W/L', <SunMedium size={14} />, 'W')}
           {renderToolBtn('pan', 'Pan', <Hand size={14} />, 'P')}
           {renderToolBtn('zoom', 'Zoom', <ZoomIn size={14} />, 'Z')}
-          {renderToolBtn('cursor3d', '3D Jump', <LocateFixed size={14} />, 'Alt+Click')}
 
           <select
             className="wl-preset-select"
             aria-label="Window/Level Presets"
             defaultValue=""
-            title="Instant RadiAnt Presets (Keys 1-6, 0 for Auto)"
+            title="W/L Presets (Keys 1–6, 0 = Default)"
             onChange={(e) => {
               const idx = Number(e.target.value);
               if (!Number.isNaN(idx) && WL_PRESETS[idx]) {
@@ -278,7 +277,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             }}
           >
             <option value="" disabled>
-              Presets (1–6)…
+              W/L…
             </option>
             {WL_PRESETS.map((p, idx) => (
               <option key={p.label} value={idx}>
@@ -287,154 +286,177 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             ))}
           </select>
 
-          <button
-            type="button"
-            className="tool-btn icon-only"
-            onClick={onRotate90}
-            title="Rotate 90° Clockwise (Shift+R)"
-          >
-            <RotateCw size={14} />
-          </button>
-          <button
-            type="button"
-            className="tool-btn icon-only"
-            onClick={onFlipH}
-            title="Flip Horizontal (H)"
-          >
-            <FlipHorizontal2 size={14} />
-          </button>
-          <button
-            type="button"
-            className="tool-btn icon-only"
-            onClick={onFlipV}
-            title="Flip Vertical (V)"
-          >
-            <FlipVertical2 size={14} />
-          </button>
-          <button
-            type="button"
-            className="tool-btn"
-            onClick={onToggleActualSize}
-            title="Toggle 1:1 Actual Pixel Size vs Fit-to-Window"
-          >
-            <span className="tool-label">1:1</span>
-          </button>
-          <button
-            type="button"
-            className="tool-btn icon-only"
-            onClick={onToggleInvert}
-            title="Invert Grayscale Polarity (I)"
-          >
-            <Sliders size={14} />
-          </button>
-          <button
-            type="button"
-            className="tool-btn icon-only"
-            onClick={onResetViewport}
-            title="Reset Active Panel Zoom, Pan, Rotate, Flip & W/L (R)"
-          >
-            <RotateCcw size={14} />
-          </button>
+          {/* RadiAnt-style Measurements Flyout */}
+          <div className="flyout-anchor">
+            <button
+              type="button"
+              className={`tool-btn ${isMeasureActive ? 'active' : ''}`}
+              onClick={() => setOpenFlyout((cur) => (cur === 'measure' ? null : 'measure'))}
+              title="Measurements & 3D Cursor"
+            >
+              <Ruler size={14} />
+              <span className="tool-label">Measure</span>
+              <ChevronDown size={12} />
+            </button>
 
-          <div className="toolbar-divider" />
+            {openFlyout === 'measure' && (
+              <div className="toolbar-flyout">
+                {([
+                  ['length', 'Length Ruler (L)', <Ruler size={14} />],
+                  ['cobb', 'Cobb Angle (C)', <Activity size={14} />],
+                  ['angle', 'Angle', <Compass size={14} />],
+                  ['ellipse', 'Ellipse ROI', <Circle size={13} />],
+                  ['probe', 'HU / Signal Probe', <Crosshair size={13} />],
+                  ['cursor3d', '3D Cursor Jump (Alt+Click)', <LocateFixed size={14} />],
+                ] as [ToolMode, string, React.ReactNode][]).map(([tool, label, icon]) => (
+                  <button
+                    key={tool}
+                    type="button"
+                    className={`flyout-item ${bindings.left === tool ? 'selected' : ''}`}
+                    onClick={() => {
+                      onBindTool(tool, 0);
+                      setOpenFlyout(null);
+                    }}
+                  >
+                    {icon}
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
-          {renderToolBtn('length', 'Ruler', <Ruler size={14} />, 'L')}
-          {renderToolBtn('angle', 'Angle', <Compass size={14} />)}
-          {renderToolBtn('cobb', 'Cobb', <Activity size={14} />, 'C')}
-          {renderToolBtn('ellipse', 'ROI', <Circle size={13} />)}
-          {renderToolBtn('probe', 'HU', <Crosshair size={13} />)}
+          {/* RadiAnt-style Transform Flyout (Rotate / Flip / Invert / 1:1 / Reset) */}
+          <div className="flyout-anchor">
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={() => setOpenFlyout((cur) => (cur === 'transform' ? null : 'transform'))}
+              title="Rotate, Flip, Invert & Reset"
+            >
+              <RotateCw size={14} />
+              <span className="tool-label">Transform</span>
+              <ChevronDown size={12} />
+            </button>
+
+            {openFlyout === 'transform' && (
+              <div className="toolbar-flyout">
+                <button type="button" className="flyout-item" onClick={() => { onRotate90(); setOpenFlyout(null); }}>
+                  <RotateCw size={14} /> <span>Rotate 90° CW (Shift+R)</span>
+                </button>
+                <button type="button" className="flyout-item" onClick={() => { onFlipH(); setOpenFlyout(null); }}>
+                  <FlipHorizontal2 size={14} /> <span>Flip Horizontal (H)</span>
+                </button>
+                <button type="button" className="flyout-item" onClick={() => { onFlipV(); setOpenFlyout(null); }}>
+                  <FlipVertical2 size={14} /> <span>Flip Vertical (V)</span>
+                </button>
+                <button type="button" className="flyout-item" onClick={() => { onToggleInvert(); setOpenFlyout(null); }}>
+                  <Sliders size={14} /> <span>Invert Grayscale (I)</span>
+                </button>
+                <button type="button" className="flyout-item" onClick={() => { onToggleActualSize(); setOpenFlyout(null); }}>
+                  <ZoomIn size={14} /> <span>Toggle 1:1 / Fit</span>
+                </button>
+                <div className="flyout-sep" />
+                <button type="button" className="flyout-item" onClick={() => { onResetViewport(); setOpenFlyout(null); }}>
+                  <RotateCcw size={14} /> <span>Reset View (R)</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Group 3: Oblique MPR/MIP, Tags, Case Sessions, Exhibit Studio & SRS-Schwab */}
+        {/* Group 3: MPR, Cine, Clean Utilities Flyout, and Tucked SRS-Schwab Toggle */}
         <div className="toolbar-group">
           <button
             type="button"
             className="tool-btn"
             disabled={!canOpenMpr}
             onClick={onOpenMpr}
-            title={
-              canOpenMpr
-                ? 'Launch 3D Oblique MPR + MIP/MinIP/Avg Slab Reconstruction'
-                : 'Select a volumetric multi-slice CT/MR series (>=8 slices) to enable Oblique MPR'
-            }
+            title={canOpenMpr ? '3D Oblique MPR & MIP/MinIP Slabs' : 'Select a multi-slice volume (>=8 slices)'}
           >
             <Maximize2 size={14} />
-            <span className="tool-label">MPR/MIP</span>
-          </button>
-
-          <button
-            type="button"
-            className="tool-btn"
-            disabled={!canOpenTags}
-            onClick={onOpenTags}
-            title="Inspect searchable DICOM Header Tags (Magnet Field, Slice Thickness, Dates, Contrast) (T)"
-          >
-            <FileCode2 size={14} />
-            <span className="tool-label">Tags</span>
+            <span className="tool-label">MPR</span>
           </button>
 
           <button
             type="button"
             className={`tool-btn ${cinePlaying ? 'active' : ''}`}
             onClick={onToggleCine}
-            title="Cine Loop Stack Playback (Space)"
+            title="Cine Loop (Space)"
           >
             {cinePlaying ? <Pause size={14} /> : <Play size={14} />}
           </button>
 
-          <button
-            type="button"
-            className="tool-btn icon-only"
-            onClick={onSaveSession}
-            title="Save Case Session (.lexcase.json — preserves layout, W/L, annotations, banners & Schwab landmarks)"
-          >
-            <Save size={14} />
-          </button>
+          <div className="flyout-anchor">
+            <button
+              type="button"
+              className={`tool-btn ${exhibit.enabled ? 'active-gold' : ''}`}
+              onClick={() => setOpenFlyout((cur) => (cur === 'more' ? null : 'more'))}
+              title="Tags, Overlays, Export & Session"
+            >
+              <MoreHorizontal size={15} />
+            </button>
 
-          <button
-            type="button"
-            className="tool-btn icon-only"
-            onClick={onLoadSession}
-            title="Restore Saved Case Session (.lexcase.json)"
-          >
-            <FolderUp size={14} />
-          </button>
+            {openFlyout === 'more' && (
+              <div className="toolbar-flyout align-right">
+                <button
+                  type="button"
+                  className="flyout-item"
+                  disabled={!canOpenTags}
+                  onClick={() => { onOpenTags(); setOpenFlyout(null); }}
+                >
+                  <FileCode2 size={14} /> <span>DICOM Tags (T)</span>
+                </button>
+                <button
+                  type="button"
+                  className={`flyout-item ${showTextOverlay ? 'selected' : ''}`}
+                  onClick={() => { onToggleTextOverlay(); setOpenFlyout(null); }}
+                >
+                  <Eye size={14} /> <span>Overlays &amp; Orientation (A)</span>
+                </button>
+                <button
+                  type="button"
+                  className={`flyout-item ${exhibit.enabled ? 'selected' : ''}`}
+                  onClick={() => { onChangeExhibit({ enabled: !exhibit.enabled }); setOpenFlyout(null); }}
+                >
+                  <ImageIcon size={14} /> <span>{exhibit.enabled ? 'Hide Export / Annotate Bar' : 'Export & Annotate Bar'}</span>
+                </button>
+                <div className="flyout-sep" />
+                <button type="button" className="flyout-item" onClick={() => { onSaveSession(); setOpenFlyout(null); }}>
+                  <Save size={14} /> <span>Save Session (.lexcase.json)</span>
+                </button>
+                <button type="button" className="flyout-item" onClick={() => { onLoadSession(); setOpenFlyout(null); }}>
+                  <FolderUp size={14} /> <span>Load Session…</span>
+                </button>
+                <div className="flyout-sep" />
+                <button type="button" className="flyout-item" onClick={() => { onLoadSampleCase(); setOpenFlyout(null); }}>
+                  <Sparkles size={14} /> <span>Load Sample Case</span>
+                </button>
+                {installPromptAvailable && (
+                  <button type="button" className="flyout-item" onClick={() => { onInstallPwa(); setOpenFlyout(null); }}>
+                    <Download size={14} /> <span>Install App</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
-          <button
-            type="button"
-            className={`tool-btn exhibit-toggle ${exhibit.enabled ? 'active-gold' : ''}`}
-            onClick={() => onChangeExhibit({ enabled: !exhibit.enabled })}
-            title="Toggle Court & Deposition Exhibit Mode (PHI Scrubber, Banners, Callouts & 4K Export)"
-          >
-            <ShieldCheck size={14} />
-            <span className="tool-label">Exhibit</span>
-          </button>
+          <div className="toolbar-divider" />
 
+          {/* Tucked-away SRS-Schwab Toggle */}
           <button
             type="button"
             className={`tool-btn schwab-toggle ${schwabOpen ? 'active-cyan' : ''}`}
             onClick={onToggleSchwab}
-            title="Toggle On-Demand SRS-Schwab & Spinopelvic Deformity Drawer"
+            title="Toggle SRS–Schwab Spinopelvic Drawer"
           >
             <Scale size={14} />
-            <span className="tool-label">Schwab</span>
+            <span className="tool-label">SRS–Schwab</span>
           </button>
-
-          {installPromptAvailable && (
-            <button
-              type="button"
-              className="tool-btn primary-ingest"
-              onClick={onInstallPwa}
-              title="Install LexDICOM to Windows Taskbar / Desktop for standalone offline use"
-            >
-              <Download size={14} />
-              <span className="tool-label">Install</span>
-            </button>
-          )}
         </div>
       </div>
 
-      {/* Slim Context-Sensitive Courtroom Exhibit Ribbon */}
+      {/* Slim Export & Annotation Ribbon (Hidden Unless Toggled via Menu) */}
       {exhibit.enabled && (
         <div className="exhibit-ribbon">
           <label className="exhibit-check">
@@ -443,29 +465,29 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               checked={exhibit.scrubPhi}
               onChange={(e) => onChangeExhibit({ scrubPhi: e.target.checked })}
             />
-            <span>Scrub Hospital PHI</span>
+            <span>Hide Patient Info</span>
           </label>
 
           <input
             type="text"
             className="exhibit-input"
-            placeholder="Case Caption (e.g. DOE v. ACME FREIGHT — CASE 24-CV-1082)"
-            value={exhibit.caseCaption}
-            onChange={(e) => onChangeExhibit({ caseCaption: e.target.value })}
+            placeholder="Header Title (optional)…"
+            value={exhibit.exhibitTitle}
+            onChange={(e) => onChangeExhibit({ exhibitTitle: e.target.value })}
           />
 
           <input
             type="text"
             className="exhibit-input"
-            placeholder="Exhibit Header (e.g. EXHIBIT 4 — PRE- vs. POST-INCIDENT LUMBAR MRI)"
-            value={exhibit.exhibitTitle}
-            onChange={(e) => onChangeExhibit({ exhibitTitle: e.target.value })}
+            placeholder="Subtitle / Caption (optional)…"
+            value={exhibit.caseCaption}
+            onChange={(e) => onChangeExhibit({ caseCaption: e.target.value })}
           />
 
           <div className="toolbar-divider" />
 
-          {renderToolBtn('arrow', 'Callout Arrow', <ArrowUpRight size={14} />)}
-          {renderToolBtn('spineLabel', 'Spine Level', <Tag size={14} />)}
+          {renderToolBtn('arrow', 'Arrow', <ArrowUpRight size={14} />)}
+          {renderToolBtn('spineLabel', 'Level', <Tag size={14} />)}
 
           <select
             className="wl-preset-select"
@@ -480,7 +502,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             ))}
           </select>
 
-          <div className="color-swatches" role="group" aria-label="Exhibit Callout Color">
+          <div className="color-swatches" role="group" aria-label="Annotation Color">
             {['#facc15', '#38bdf8', '#fb7185', '#4ade80'].map((c) => (
               <button
                 key={c}
@@ -488,7 +510,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 className={`color-dot ${exhibit.annotationColor === c ? 'selected' : ''}`}
                 style={{ backgroundColor: c }}
                 onClick={() => onChangeExhibit({ annotationColor: c })}
-                title={`Callout color ${c}`}
+                title={`Color ${c}`}
               />
             ))}
           </div>
@@ -498,18 +520,18 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               type="button"
               className="export-btn"
               onClick={() => onExportExhibit('png')}
-              title="Export High-DPI Lossless 4K PNG Exhibit"
+              title="Export High-DPI PNG"
             >
               <Download size={14} />
-              <span>Export 4K PNG</span>
+              <span>Export PNG</span>
             </button>
             <button
               type="button"
               className="export-btn secondary"
               onClick={() => onExportExhibit('jpeg')}
-              title="Export High-DPI Courtroom JPEG Exhibit"
+              title="Export High-DPI JPEG"
             >
-              <span>Export JPG</span>
+              <span>JPG</span>
             </button>
           </div>
         </div>

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderOpen, Shield, Sparkles } from 'lucide-react';
+import { FolderOpen, Sparkles } from 'lucide-react';
 import {
   DicomSeries,
   DicomSliceRef,
@@ -39,6 +39,14 @@ import {
   parseLexCaseSession,
   serializeLexCaseSession,
 } from './engine/sessionSerializer';
+import {
+  isNativeDesktop,
+  nativeFileToCandidate,
+  nativeGetLaunchPaths,
+  nativeOpenFilesDialog,
+  nativeOpenFolderDialog,
+  nativeScanPaths,
+} from './engine/nativeBridge';
 import { TopToolbar, WL_PRESETS } from './components/TopToolbar';
 import { SeriesRail } from './components/SeriesRail';
 import { ViewportPanel } from './components/ViewportPanel';
@@ -131,7 +139,9 @@ export const App: React.FC = () => {
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [statusMessage, setStatusMessage] = useState(
-    'Ready — 100% Local Execution (Folders, Multi-Frame DICOM & .ZIP Supported)'
+    isNativeDesktop()
+      ? 'Ready — LexDICOM Native Desktop (GPU WebGL2)'
+      : 'Ready — LexDICOM Local Mode (GPU WebGL2)'
   );
   const [hoverTelemetry, setHoverTelemetry] = useState('');
   const [dragOverlayActive, setDragOverlayActive] = useState(false);
@@ -302,7 +312,45 @@ export const App: React.FC = () => {
     [populateThumbnailsInBackground, studies]
   );
 
+  const ingestNativePaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths || paths.length === 0) return;
+      setIsScanning(true);
+      setStatusMessage('Scanning disk via native NTFS reader…');
+      try {
+        const discovered = await nativeScanPaths(paths);
+        const candidates = discovered.map(nativeFileToCandidate);
+        await ingestCandidates(candidates);
+      } catch (err: unknown) {
+        setIsScanning(false);
+        setStatusMessage(`Native scan error: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      }
+    },
+    [ingestCandidates]
+  );
+
+  // Auto-open files/folders passed via Windows Explorer double-click or "Open with LexDICOM"
+  useEffect(() => {
+    if (!isNativeDesktop()) return;
+    nativeGetLaunchPaths()
+      .then((paths) => {
+        if (paths && paths.length > 0) {
+          void ingestNativePaths(paths);
+        }
+      })
+      .catch(() => {});
+  }, [ingestNativePaths]);
+
   const handleOpenFolder = useCallback(async () => {
+    if (isNativeDesktop()) {
+      try {
+        const picked = await nativeOpenFolderDialog();
+        if (picked) await ingestNativePaths([picked]);
+      } catch {
+        // User cancelled dialog
+      }
+      return;
+    }
     const winWithPicker = window as unknown as {
       showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>;
     };
@@ -310,7 +358,7 @@ export const App: React.FC = () => {
       try {
         const dirHandle = await winWithPicker.showDirectoryPicker();
         setIsScanning(true);
-        setStatusMessage(`Scanning folder "${dirHandle.name}" recursively…`);
+        setStatusMessage(`Scanning folder "${dirHandle.name}"…`);
         const entries = await collectFromDirectoryHandle(dirHandle);
         await ingestCandidates(entries);
         return;
@@ -320,7 +368,20 @@ export const App: React.FC = () => {
       }
     }
     folderInputRef.current?.click();
-  }, [ingestCandidates]);
+  }, [ingestCandidates, ingestNativePaths]);
+
+  const handleOpenFiles = useCallback(async () => {
+    if (isNativeDesktop()) {
+      try {
+        const picked = await nativeOpenFilesDialog();
+        if (picked && picked.length > 0) await ingestNativePaths(picked);
+      } catch {
+        // User cancelled
+      }
+      return;
+    }
+    filesInputRef.current?.click();
+  }, [ingestNativePaths]);
 
   const hangSeriesInPanel = useCallback(
     (panelIndex: number, studyUID: string, seriesUID: string) => {
@@ -722,7 +783,7 @@ export const App: React.FC = () => {
         cinePlaying={cinePlaying}
         onToggleCine={() => setCinePlaying((v) => !v)}
         onOpenFolder={handleOpenFolder}
-        onOpenFiles={() => filesInputRef.current?.click()}
+        onOpenFiles={handleOpenFiles}
         onLoadSampleCase={() => ingestCandidates(buildSampleLegalCaseEntries())}
         onApplyPreset={(wc, ww) => {
           setPanels((prev) =>
@@ -882,38 +943,32 @@ export const App: React.FC = () => {
           {studies.length === 0 ? (
             <div className="welcome-hero">
               <div className="hero-card">
-                <div className="hero-badge">
-                  <Shield size={14} /> 100% Offline Local-First · Zero Cloud Uploads
-                </div>
-                <h1>LexDICOM Medicolegal Workstation</h1>
+                <h1>LexDICOM</h1>
                 <p>
-                  Drop any unsorted legal-firm DICOM folder, hospital CD dump, or PowerShare/Ambra{' '}
-                  <strong>.ZIP archive</strong>. LexDICOM decodes single &amp; multi-frame DICOMs,
-                  delivers RadiAnt-grade Oblique MPR/MIP slabs, 3D cursor localization, and exports
-                  4K courtroom-ready exhibits.
+                  Drop any DICOM folder, file, or <strong>.ZIP</strong> archive anywhere to open.
                 </p>
                 <div className="hero-actions">
                   <button type="button" className="hero-btn primary" onClick={handleOpenFolder}>
                     <FolderOpen size={18} />
-                    <span>Open Unsorted DICOM Folder</span>
+                    <span>Open DICOM Folder</span>
                   </button>
                   <button
                     type="button"
                     className="hero-btn secondary"
                     onClick={() => ingestCandidates(buildSampleLegalCaseEntries())}
                   >
-                    <Sparkles size={18} />
-                    <span>Load Sample Legal Case (2022 vs. 2024 MRI + Spine X-Ray)</span>
+                    <Sparkles size={16} />
+                    <span>Load Sample Study</span>
                   </button>
                 </div>
                 <div className="hero-shortcuts">
-                  <span><strong>Keys 1–6</strong> instant W/L presets</span>
+                  <span><strong>1–6</strong> W/L Presets</span>
                   <span>·</span>
-                  <span><strong>Alt+Click</strong> 3D Cursor Jump</span>
+                  <span><strong>Alt+Click</strong> 3D Cursor</span>
                   <span>·</span>
-                  <span><strong>Shift+R / H / V</strong> Rotate &amp; Flip</span>
+                  <span><strong>Tab</strong> Maximize Cycle</span>
                   <span>·</span>
-                  <span><strong>Tab</strong> maximize cycle</span>
+                  <span><strong>T</strong> DICOM Tags</span>
                 </div>
               </div>
             </div>
@@ -1010,7 +1065,7 @@ export const App: React.FC = () => {
             Mouse: L={bindings.left} · M={bindings.middle} · R={bindings.right}
           </span>
           <span className="telemetry-chip">
-            Cache: {cacheInfo.cachedSlices} slices ({cacheInfo.usedMegabytes} / 256 MB)
+            {cacheInfo.gpuActive ? 'GPU WebGL2' : 'CPU'} · {cacheInfo.cachedSlices} slices ({cacheInfo.usedMegabytes} / {cacheInfo.maxMegabytes} MB)
           </span>
           <span>© 2026 A. Alex Mohit</span>
         </div>
@@ -1020,7 +1075,7 @@ export const App: React.FC = () => {
       {isScanning && scanProgress && (
         <div className="scan-overlay">
           <div className="scan-modal">
-            <h3>Scanning Legal DICOM Archive…</h3>
+            <h3>Scanning DICOM Folder…</h3>
             <p>
               Checked {scanProgress.scannedFiles} / {scanProgress.totalCandidateFiles} files ·{' '}
               <strong>{scanProgress.validDicomSlices} valid DICOM frames</strong> (skipped{' '}

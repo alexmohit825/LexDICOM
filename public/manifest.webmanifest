@@ -1,14 +1,14 @@
 {
-  "name": "LexDICOM — Medicolegal DICOM Workstation",
+  "name": "LexDICOM",
   "short_name": "LexDICOM",
-  "description": "Local-First RadiAnt-Style Medicolegal DICOM Viewer, Longitudinal Comparator & Court Exhibit Studio",
+  "description": "Fast DICOM Viewer",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "landscape",
   "background_color": "#0b0e14",
   "theme_color": "#0b0e14",
-  "categories": ["medical", "productivity", "utilities"],
+  "categories": ["medical", "utilities"],
   "icons": [
     {
       "src": "./icons/icon-192.png",

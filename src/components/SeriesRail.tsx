@@ -63,9 +63,9 @@ export const SeriesRail: React.FC<SeriesRailProps> = ({
       {studies.length === 0 ? (
         <div className="rail-empty">
           <FolderPlus size={26} className="muted-icon" />
-          <p>Drop any unsorted legal DICOM folder here or click Open Folder.</p>
+          <p>Drop a DICOM folder or .ZIP here, or click Open.</p>
           <button type="button" className="rail-mini-btn accent" onClick={onOpenFolder}>
-            Choose Folder…
+            Open Folder…
           </button>
         </div>
       ) : (

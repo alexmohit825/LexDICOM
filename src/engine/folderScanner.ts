@@ -22,6 +22,9 @@ export interface CandidateFileEntry {
   name: string;
   relativePath: string;
   getFile: () => Promise<File>;
+  /** Optional fast header-only reader (used by Native Windows Rust NTFS scanner) */
+  getHeaderBytes?: (maxBytes: number) => Promise<Uint8Array>;
+  size?: number;
 }
 
 function shouldSkipByFilename(name: string): boolean {
@@ -182,17 +185,32 @@ async function parseCandidateHeader(entry: CandidateFileEntry): Promise<{
 } | null> {
   if (shouldSkipByFilename(entry.name)) return null;
 
-  let file: File;
-  try {
-    file = await entry.getFile();
-  } catch {
-    return null;
-  }
-  if (file.size < 140) return null;
+  let byteArray: Uint8Array;
+  let fileSize = entry.size ?? 0;
 
-  const sliceBlob = file.slice(0, Math.min(file.size, HEADER_SCAN_BYTES));
-  const buf = await sliceBlob.arrayBuffer();
-  const byteArray = new Uint8Array(buf);
+  if (entry.getHeaderBytes) {
+    if (fileSize > 0 && fileSize < 140) return null;
+    try {
+      byteArray = await entry.getHeaderBytes(HEADER_SCAN_BYTES);
+    } catch {
+      return null;
+    }
+    if (byteArray.byteLength < 140) return null;
+    if (!fileSize) fileSize = byteArray.byteLength;
+  } else {
+    let file: File;
+    try {
+      file = await entry.getFile();
+    } catch {
+      return null;
+    }
+    if (file.size < 140) return null;
+    fileSize = file.size;
+    const sliceBlob = file.slice(0, Math.min(file.size, HEADER_SCAN_BYTES));
+    const buf = await sliceBlob.arrayBuffer();
+    byteArray = new Uint8Array(buf);
+  }
+
   const sig = hasDicomSignature(byteArray);
   if (!sig.isDicom) return null;
 
@@ -216,7 +234,7 @@ async function parseCandidateHeader(entry: CandidateFileEntry): Promise<{
   const numberOfFrames = Math.max(1, dataSet.intString('x00280008') ?? 1);
   const transferSyntaxUID = (dataSet.string('x00020010') ?? '1.2.840.10008.1.2').trim();
   const sopInstanceUID =
-    (dataSet.string('x00080018') ?? `${entry.relativePath}-${file.size}`).trim();
+    (dataSet.string('x00080018') ?? `${entry.relativePath}-${fileSize}`).trim();
   const studyInstanceUID =
     (dataSet.string('x0020000d') ?? `study-${dataSet.string('x00100020') ?? 'unknown'}`).trim();
   const seriesInstanceUID =

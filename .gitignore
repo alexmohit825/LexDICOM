@@ -4,3 +4,6 @@ dist-ssr
 *.local
 .DS_Store
 Thumbs.db
+
+src-tauri/target
+dist-win
