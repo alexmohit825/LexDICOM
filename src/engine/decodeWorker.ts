@@ -208,14 +208,14 @@ self.onmessage = (evt: MessageEvent<WorkerDecodeRequest>) => {
     if (!Number.isFinite(minVal)) minVal = 0;
     if (!Number.isFinite(maxVal)) maxVal = 1000;
 
-    const transfers: Transferable[] = [scalarData.buffer];
-    if (rgbData) transfers.push(rgbData.buffer);
+    const transfers: Transferable[] = [scalarData.buffer as ArrayBuffer];
+    if (rgbData) transfers.push(rgbData.buffer as ArrayBuffer);
 
     const resp: WorkerDecodeResponse = {
       id: req.id,
       ok: true,
-      scalarBuffer: scalarData.buffer,
-      rgbBuffer: rgbData?.buffer,
+      scalarBuffer: scalarData.buffer as ArrayBuffer,
+      rgbBuffer: rgbData ? (rgbData.buffer as ArrayBuffer) : undefined,
       minVal,
       maxVal,
     };
