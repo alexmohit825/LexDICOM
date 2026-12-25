@@ -1,10 +1,15 @@
 import dicomParser from 'dicom-parser';
 import { Decoder as JpegLosslessDecoder } from 'jpeg-lossless-decoder-js';
-import { DecodedSlice, DicomSliceRef } from '../types/dicom';
+import { DecodedSlice, DicomSliceRef, DicomTagEntry } from '../types/dicom';
 
 const MAX_CACHE_BYTES = 256 * 1024 * 1024; // 256 MB strict cap to prevent Chromium tab OOM
 const sliceCache = new Map<string, DecodedSlice>();
+const inFlightDecodes = new Map<string, Promise<DecodedSlice>>();
 let currentCacheBytes = 0;
+
+// Small rendered VOI-LUT canvas cache (eliminates CPU pixel loop during pan/zoom/annotations)
+const MAX_RENDER_CANVAS_CACHE = 18;
+const renderedCanvasCache = new Map<string, HTMLCanvasElement>();
 
 let cornerstoneInitialized = false;
 let cornerstoneLoaderPromise: Promise<typeof import('@cornerstonejs/dicom-image-loader') | null> | null = null;
@@ -37,10 +42,15 @@ export function evictSeriesFromCache(seriesInstanceUID: string): void {
       sliceCache.delete(key);
     }
   }
+  for (const key of Array.from(renderedCanvasCache.keys())) {
+    if (key.startsWith(prefix)) renderedCanvasCache.delete(key);
+  }
 }
 
 export function clearDecodeCache(): void {
   sliceCache.clear();
+  inFlightDecodes.clear();
+  renderedCanvasCache.clear();
   currentCacheBytes = 0;
 }
 
@@ -93,7 +103,6 @@ export function decodeRleFrame(
     let dstIdx = 0;
 
     while (srcIdx < nextOffset && dstIdx < pixelCount) {
-      // Signed 8-bit header byte per PackBits spec
       const n = (rleBytes[srcIdx++] << 24) >> 24;
       if (n >= 0 && n <= 127) {
         const count = n + 1;
@@ -107,11 +116,9 @@ export function decodeRleFrame(
           decodedPlane[dstIdx++] = val;
         }
       }
-      // n === -128 is NOOP
     }
 
     if (samplesPerPixel === 1 && bytesPerSample === 2) {
-      // Segment 0 = MSB, Segment 1 = LSB -> Little Endian [LSB, MSB]
       const bytePos = s === 0 ? 1 : 0;
       for (let i = 0; i < pixelCount; i++) {
         out[i * 2 + bytePos] = decodedPlane[i];
@@ -127,10 +134,31 @@ export function decodeRleFrame(
   return out;
 }
 
-function extractEncapsulatedFrame(dataSet: dicomParser.DataSet, pixelElement: dicomParser.Element): Uint8Array {
+function extractEncapsulatedFrame(
+  dataSet: dicomParser.DataSet,
+  pixelElement: dicomParser.Element,
+  frameIndex = 0,
+  numberOfFrames = 1
+): Uint8Array {
   if (pixelElement.fragments && pixelElement.fragments.length > 0) {
-    if (pixelElement.basicOffsetTable && pixelElement.basicOffsetTable.length > 0) {
-      return dicomParser.readEncapsulatedImageFrame(dataSet, pixelElement, 0);
+    if (pixelElement.basicOffsetTable && pixelElement.basicOffsetTable.length > frameIndex) {
+      return dicomParser.readEncapsulatedImageFrame(dataSet, pixelElement, frameIndex);
+    }
+    if (numberOfFrames > 1 && pixelElement.fragments.length === numberOfFrames) {
+      return dicomParser.readEncapsulatedPixelDataFromFragments(
+        dataSet,
+        pixelElement,
+        frameIndex,
+        1
+      );
+    }
+    if (numberOfFrames > 1 && frameIndex < pixelElement.fragments.length) {
+      return dicomParser.readEncapsulatedPixelDataFromFragments(
+        dataSet,
+        pixelElement,
+        frameIndex,
+        1
+      );
     }
     return dicomParser.readEncapsulatedPixelDataFromFragments(
       dataSet,
@@ -200,7 +228,6 @@ function convertRawBytesToScalar(
       let raw: number;
       if (signed) {
         const u = view.getUint16(i * 2, littleEndian);
-        // Sign-extend if bitsStored < 16 (e.g. 12-bit signed CT)
         raw = shift > 0 ? ((u << shift) << 16) >> (16 + shift) : view.getInt16(i * 2, littleEndian);
       } else {
         raw = view.getUint16(i * 2, littleEndian) & mask;
@@ -227,163 +254,213 @@ function convertRawBytesToScalar(
   return { scalarData, minVal, maxVal };
 }
 
-/** Decodes any hospital DICOM slice into a rescaled Float32 clinical buffer */
+/** Decodes any hospital DICOM slice (single or multi-frame) into a rescaled Float32 buffer */
 export async function decodeDicomSlice(slice: DicomSliceRef): Promise<DecodedSlice> {
   const cached = sliceCache.get(slice.id);
   if (cached) {
-    // Refresh LRU order
     sliceCache.delete(slice.id);
     sliceCache.set(slice.id, cached);
     return cached;
   }
 
-  const file = await slice.getFile();
-  const arrayBuffer = await file.arrayBuffer();
-  const byteArray = new Uint8Array(arrayBuffer);
-  const ts = slice.transferSyntaxUID;
+  const existingPromise = inFlightDecodes.get(slice.id);
+  if (existingPromise) return existingPromise;
 
-  const isUncompressed =
-    ts === '1.2.840.10008.1.2' ||
-    ts === '1.2.840.10008.1.2.1' ||
-    ts === '1.2.840.10008.1.2.2';
+  const promise = (async () => {
+    const file = await slice.getFile();
+    const arrayBuffer = await file.arrayBuffer();
+    const byteArray = new Uint8Array(arrayBuffer);
+    const ts = slice.transferSyntaxUID;
+    const frameIndex = slice.frameIndex ?? 0;
+    const numberOfFrames = slice.numberOfFrames ?? 1;
 
-  const isJpegLossless =
-    ts === '1.2.840.10008.1.2.4.70' ||
-    ts === '1.2.840.10008.1.2.4.57';
+    const isUncompressed =
+      ts === '1.2.840.10008.1.2' ||
+      ts === '1.2.840.10008.1.2.1' ||
+      ts === '1.2.840.10008.1.2.2';
 
-  const isRle = ts === '1.2.840.10008.1.2.5';
-  const isJpegBaseline8 = ts === '1.2.840.10008.1.2.4.50';
+    const isJpegLossless =
+      ts === '1.2.840.10008.1.2.4.70' ||
+      ts === '1.2.840.10008.1.2.4.57';
 
-  let scalarData: Float32Array | null = null;
-  let rgbData: Uint8ClampedArray | undefined;
-  let minVal = 0;
-  let maxVal = 1000;
+    const isRle = ts === '1.2.840.10008.1.2.5';
+    const isJpegBaseline8 = ts === '1.2.840.10008.1.2.4.50';
 
-  const dataSet = dicomParser.parseDicom(byteArray);
-  const pixelElement = dataSet.elements.x7fe00010;
-  if (!pixelElement) {
-    throw new Error(`Missing PixelData (7FE0,0010) in ${slice.fileName}`);
+    let scalarData: Float32Array | null = null;
+    let rgbData: Uint8ClampedArray | undefined;
+    let minVal = 0;
+    let maxVal = 1000;
+
+    const dataSet = dicomParser.parseDicom(byteArray);
+    const pixelElement = dataSet.elements.x7fe00010;
+    if (!pixelElement) {
+      throw new Error(`Missing PixelData (7FE0,0010) in ${slice.fileName}`);
+    }
+
+    if (isUncompressed) {
+      const bytesPerSample = Math.ceil(slice.bitsAllocated / 8);
+      const frameByteSize = slice.rows * slice.columns * bytesPerSample * slice.samplesPerPixel;
+      const frameOffset = pixelElement.dataOffset + frameIndex * frameByteSize;
+      const available = Math.max(0, Math.min(frameByteSize, pixelElement.length - frameIndex * frameByteSize));
+      const rawBytes = new Uint8Array(byteArray.buffer, byteArray.byteOffset + frameOffset, available);
+      const res = convertRawBytesToScalar(rawBytes, slice, ts === '1.2.840.10008.1.2.2');
+      scalarData = res.scalarData;
+      rgbData = res.rgbData;
+      minVal = res.minVal;
+      maxVal = res.maxVal;
+    } else if (isJpegLossless) {
+      const frameBytes = extractEncapsulatedFrame(dataSet, pixelElement, frameIndex, numberOfFrames);
+      const decoder = new JpegLosslessDecoder();
+      const bytesPerSample = slice.bitsAllocated <= 8 ? 1 : 2;
+      const decodedBuf = decoder.decode(
+        frameBytes.buffer as ArrayBuffer,
+        frameBytes.byteOffset,
+        frameBytes.byteLength,
+        bytesPerSample
+      );
+      const res = convertRawBytesToScalar(new Uint8Array(decodedBuf), slice, false);
+      scalarData = res.scalarData;
+      rgbData = res.rgbData;
+      minVal = res.minVal;
+      maxVal = res.maxVal;
+    } else if (isRle) {
+      const frameBytes = extractEncapsulatedFrame(dataSet, pixelElement, frameIndex, numberOfFrames);
+      const rawBytes = decodeRleFrame(
+        frameBytes,
+        slice.rows,
+        slice.columns,
+        slice.bitsAllocated,
+        slice.samplesPerPixel
+      );
+      const res = convertRawBytesToScalar(rawBytes, slice, false);
+      scalarData = res.scalarData;
+      rgbData = res.rgbData;
+      minVal = res.minVal;
+      maxVal = res.maxVal;
+    } else if (isJpegBaseline8 && typeof createImageBitmap === 'function') {
+      const frameBytes = extractEncapsulatedFrame(dataSet, pixelElement, frameIndex, numberOfFrames);
+      const frameCopy = new Uint8Array(frameBytes.byteLength);
+      frameCopy.set(frameBytes);
+      const blob = new Blob([frameCopy.buffer], { type: 'image/jpeg' });
+      const bmp = await createImageBitmap(blob);
+      const off = new OffscreenCanvas(bmp.width, bmp.height);
+      const ctx = off.getContext('2d')!;
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      const imgData = ctx.getImageData(0, 0, slice.columns, slice.rows).data;
+      const numPixels = slice.rows * slice.columns;
+      scalarData = new Float32Array(numPixels);
+      if (slice.samplesPerPixel === 3) {
+        rgbData = new Uint8ClampedArray(imgData);
+      }
+      minVal = Infinity;
+      maxVal = -Infinity;
+      const slope = slice.rescaleSlope || 1;
+      const intercept = slice.rescaleIntercept || 0;
+      for (let i = 0; i < numPixels; i++) {
+        const lum =
+          slice.samplesPerPixel === 3
+            ? 0.299 * imgData[i * 4] + 0.587 * imgData[i * 4 + 1] + 0.114 * imgData[i * 4 + 2]
+            : imgData[i * 4] * slope + intercept;
+        scalarData[i] = lum;
+        if (lum < minVal) minVal = lum;
+        if (lum > maxVal) maxVal = lum;
+      }
+    } else {
+      const csLoader = await getCornerstoneLoader();
+      if (!csLoader) {
+        throw new Error(`Unsupported compressed Transfer Syntax ${ts}`);
+      }
+      const baseImageId = csLoader.wadouri.fileManager.add(file);
+      const imageId = numberOfFrames > 1 ? `${baseImageId}?frame=${frameIndex + 1}` : baseImageId;
+      const csCore = await import('@cornerstonejs/core');
+      const image = await csCore.imageLoader.loadImage(imageId);
+      const pixData = image.getPixelData();
+      const numPixels = slice.rows * slice.columns;
+      scalarData = new Float32Array(numPixels);
+      const slope = image.slope ?? slice.rescaleSlope ?? 1;
+      const intercept = image.intercept ?? slice.rescaleIntercept ?? 0;
+      minVal = Infinity;
+      maxVal = -Infinity;
+      for (let i = 0; i < numPixels; i++) {
+        const val = Number(pixData[i]) * slope + intercept;
+        scalarData[i] = val;
+        if (val < minVal) minVal = val;
+        if (val > maxVal) maxVal = val;
+      }
+    }
+
+    let defaultWc = slice.windowCenter;
+    let defaultWw = slice.windowWidth;
+    if (
+      !Number.isFinite(defaultWc) ||
+      !Number.isFinite(defaultWw) ||
+      defaultWw <= 1 ||
+      (defaultWc === 400 && defaultWw === 800 && maxVal < 300)
+    ) {
+      defaultWc = (minVal + maxVal) / 2;
+      defaultWw = Math.max(1, maxVal - minVal);
+    }
+
+    const decoded: DecodedSlice = {
+      sliceId: slice.id,
+      rows: slice.rows,
+      columns: slice.columns,
+      samplesPerPixel: slice.samplesPerPixel,
+      photometricInterpretation: slice.photometricInterpretation,
+      scalarData: scalarData!,
+      rgbData,
+      minValue: minVal,
+      maxValue: maxVal,
+      defaultWindowCenter: Math.round(defaultWc),
+      defaultWindowWidth: Math.round(defaultWw),
+      byteLength: scalarData!.byteLength + (rgbData ? rgbData.byteLength : 0),
+    };
+
+    putInCache(slice.id, decoded);
+    return decoded;
+  })();
+
+  inFlightDecodes.set(slice.id, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightDecodes.delete(slice.id);
   }
+}
 
-  if (isUncompressed) {
-    const rawBytes = new Uint8Array(
-      byteArray.buffer,
-      byteArray.byteOffset + pixelElement.dataOffset,
-      pixelElement.length
-    );
-    const res = convertRawBytesToScalar(rawBytes, slice, ts === '1.2.840.10008.1.2.2');
-    scalarData = res.scalarData;
-    rgbData = res.rgbData;
-    minVal = res.minVal;
-    maxVal = res.maxVal;
-  } else if (isJpegLossless) {
-    // Hospital CD #1 format: JPEG Lossless Process 14 (1.2.840.10008.1.2.4.70 / .57)
-    const frameBytes = extractEncapsulatedFrame(dataSet, pixelElement);
-    const decoder = new JpegLosslessDecoder();
-    const bytesPerSample = slice.bitsAllocated <= 8 ? 1 : 2;
-    const decodedBuf = decoder.decode(
-      frameBytes.buffer as ArrayBuffer,
-      frameBytes.byteOffset,
-      frameBytes.byteLength,
-      bytesPerSample
-    );
-    const res = convertRawBytesToScalar(new Uint8Array(decodedBuf), slice, false);
-    scalarData = res.scalarData;
-    rgbData = res.rgbData;
-    minVal = res.minVal;
-    maxVal = res.maxVal;
-  } else if (isRle) {
-    const frameBytes = extractEncapsulatedFrame(dataSet, pixelElement);
-    const rawBytes = decodeRleFrame(
-      frameBytes,
-      slice.rows,
-      slice.columns,
-      slice.bitsAllocated,
-      slice.samplesPerPixel
-    );
-    const res = convertRawBytesToScalar(rawBytes, slice, false);
-    scalarData = res.scalarData;
-    rgbData = res.rgbData;
-    minVal = res.minVal;
-    maxVal = res.maxVal;
-  } else if (isJpegBaseline8 && typeof createImageBitmap === 'function') {
-    const frameBytes = extractEncapsulatedFrame(dataSet, pixelElement);
-    const frameCopy = new Uint8Array(frameBytes.byteLength);
-    frameCopy.set(frameBytes);
-    const blob = new Blob([frameCopy.buffer], { type: 'image/jpeg' });
-    const bmp = await createImageBitmap(blob);
-    const off = new OffscreenCanvas(bmp.width, bmp.height);
-    const ctx = off.getContext('2d')!;
-    ctx.drawImage(bmp, 0, 0);
-    bmp.close();
-    const imgData = ctx.getImageData(0, 0, slice.columns, slice.rows).data;
-    const numPixels = slice.rows * slice.columns;
-    scalarData = new Float32Array(numPixels);
-    if (slice.samplesPerPixel === 3) {
-      rgbData = new Uint8ClampedArray(imgData);
-    }
-    minVal = Infinity;
-    maxVal = -Infinity;
-    const slope = slice.rescaleSlope || 1;
-    const intercept = slice.rescaleIntercept || 0;
-    for (let i = 0; i < numPixels; i++) {
-      const lum =
-        slice.samplesPerPixel === 3
-          ? 0.299 * imgData[i * 4] + 0.587 * imgData[i * 4 + 1] + 0.114 * imgData[i * 4 + 2]
-          : imgData[i * 4] * slope + intercept;
-      scalarData[i] = lum;
-      if (lum < minVal) minVal = lum;
-      if (lum > maxVal) maxVal = lum;
-    }
-  } else {
-    // Delegate JPEG 2000 (.90/.91), JPEG-LS (.80/.81), Extended 12-bit JPEG (.51) to Cornerstone3D WASM Loader
-    const csLoader = await getCornerstoneLoader();
-    if (!csLoader) {
-      throw new Error(`Unsupported compressed Transfer Syntax ${ts}`);
-    }
-    const imageId = csLoader.wadouri.fileManager.add(file);
-    const csCore = await import('@cornerstonejs/core');
-    const image = await csCore.imageLoader.loadImage(imageId);
-    const pixData = image.getPixelData();
-    const numPixels = slice.rows * slice.columns;
-    scalarData = new Float32Array(numPixels);
-    const slope = image.slope ?? slice.rescaleSlope ?? 1;
-    const intercept = image.intercept ?? slice.rescaleIntercept ?? 0;
-    minVal = Infinity;
-    maxVal = -Infinity;
-    for (let i = 0; i < numPixels; i++) {
-      const val = Number(pixData[i]) * slope + intercept;
-      scalarData[i] = val;
-      if (val < minVal) minVal = val;
-      if (val > maxVal) maxVal = val;
-    }
+/**
+ * RadiAnt-style non-blocking background neighbor prefetcher.
+ * Pre-decodes ±radius adjacent slices during idle windows so scrolling feels instantaneous.
+ */
+let activePrefetchToken = 0;
+export function prefetchAdjacentSlices(
+  slices: DicomSliceRef[],
+  centerIndex: number,
+  radius = 4
+): void {
+  const token = ++activePrefetchToken;
+  const targets: DicomSliceRef[] = [];
+  for (let offset = 1; offset <= radius; offset++) {
+    if (centerIndex + offset < slices.length) targets.push(slices[centerIndex + offset]);
+    if (centerIndex - offset >= 0) targets.push(slices[centerIndex - offset]);
   }
+  const pending = targets.filter((s) => !sliceCache.has(s.id) && !inFlightDecodes.has(s.id));
+  if (pending.length === 0) return;
 
-  // Fallback auto-window if header WW/WL was missing or degenerate
-  let defaultWc = slice.windowCenter;
-  let defaultWw = slice.windowWidth;
-  if (!Number.isFinite(defaultWc) || !Number.isFinite(defaultWw) || defaultWw <= 1 || (defaultWc === 400 && defaultWw === 800 && maxVal < 300)) {
-    defaultWc = (minVal + maxVal) / 2;
-    defaultWw = Math.max(1, maxVal - minVal);
-  }
-
-  const decoded: DecodedSlice = {
-    sliceId: slice.id,
-    rows: slice.rows,
-    columns: slice.columns,
-    samplesPerPixel: slice.samplesPerPixel,
-    photometricInterpretation: slice.photometricInterpretation,
-    scalarData: scalarData!,
-    rgbData,
-    minValue: minVal,
-    maxValue: maxVal,
-    defaultWindowCenter: Math.round(defaultWc),
-    defaultWindowWidth: Math.round(defaultWw),
-    byteLength: scalarData!.byteLength + (rgbData ? rgbData.byteLength : 0),
+  let idx = 0;
+  const step = () => {
+    if (token !== activePrefetchToken || idx >= pending.length) return;
+    const sl = pending[idx++];
+    decodeDicomSlice(sl)
+      .catch(() => {})
+      .finally(() => {
+        if (token === activePrefetchToken && idx < pending.length) {
+          window.setTimeout(step, 12);
+        }
+      });
   };
-
-  putInCache(slice.id, decoded);
-  return decoded;
+  window.setTimeout(step, 24);
 }
 
 /** Renders a decoded Float32 slice into RGBA pixels applying DICOM PS3.3 Linear VOI LUT (WW/WL) */
@@ -436,18 +513,46 @@ export function renderSliceToImageData(
   return imgData;
 }
 
+/**
+ * Cached VOI-LUT offscreen canvas keyed by (sliceId, wc, ww, invert).
+ * Eliminates expensive per-pixel loops during pan, zoom, rotation, crosshair, and annotation editing.
+ */
+export function getRenderedSliceCanvas(
+  decoded: DecodedSlice,
+  windowCenter: number,
+  windowWidth: number,
+  invert: boolean
+): HTMLCanvasElement {
+  const key = `${decoded.sliceId}|${Math.round(windowCenter)}|${Math.round(windowWidth)}|${invert ? 1 : 0}`;
+  const hit = renderedCanvasCache.get(key);
+  if (hit) {
+    renderedCanvasCache.delete(key);
+    renderedCanvasCache.set(key, hit);
+    return hit;
+  }
+
+  const imgData = renderSliceToImageData(decoded, windowCenter, windowWidth, invert);
+  const canvas = document.createElement('canvas');
+  canvas.width = decoded.columns;
+  canvas.height = decoded.rows;
+  canvas.getContext('2d')!.putImageData(imgData, 0, 0);
+
+  if (renderedCanvasCache.size >= MAX_RENDER_CANVAS_CACHE) {
+    const oldest = renderedCanvasCache.keys().next().value;
+    if (oldest) renderedCanvasCache.delete(oldest);
+  }
+  renderedCanvasCache.set(key, canvas);
+  return canvas;
+}
+
 export async function generateSeriesThumbnail(slice: DicomSliceRef): Promise<string> {
   const decoded = await decodeDicomSlice(slice);
-  const imgData = renderSliceToImageData(
+  const srcCanvas = getRenderedSliceCanvas(
     decoded,
     decoded.defaultWindowCenter,
     decoded.defaultWindowWidth,
     false
   );
-  const srcCanvas = document.createElement('canvas');
-  srcCanvas.width = decoded.columns;
-  srcCanvas.height = decoded.rows;
-  srcCanvas.getContext('2d')!.putImageData(imgData, 0, 0);
 
   const thumbSize = 96;
   const thumbCanvas = document.createElement('canvas');
@@ -462,4 +567,192 @@ export async function generateSeriesThumbnail(slice: DicomSliceRef): Promise<str
   const drawH = decoded.rows * scale;
   tctx.drawImage(srcCanvas, (thumbSize - drawW) / 2, (thumbSize - drawH) / 2, drawW, drawH);
   return thumbCanvas.toDataURL('image/jpeg', 0.85);
+}
+
+// ============================================================================
+// DICOM Header & Tag Inspector Dictionary (Medicolegal Verification)
+// ============================================================================
+const TRANSFER_SYNTAX_NAMES: Record<string, string> = {
+  '1.2.840.10008.1.2': 'Implicit VR Little Endian',
+  '1.2.840.10008.1.2.1': 'Explicit VR Little Endian',
+  '1.2.840.10008.1.2.2': 'Explicit VR Big Endian',
+  '1.2.840.10008.1.2.4.50': 'JPEG Baseline (8-bit)',
+  '1.2.840.10008.1.2.4.51': 'JPEG Extended (12-bit)',
+  '1.2.840.10008.1.2.4.57': 'JPEG Lossless Non-Hierarchical (Process 14)',
+  '1.2.840.10008.1.2.4.70': 'JPEG Lossless First-Order Prediction (Process 14 SV1)',
+  '1.2.840.10008.1.2.4.80': 'JPEG-LS Lossless',
+  '1.2.840.10008.1.2.4.81': 'JPEG-LS Near-Lossless',
+  '1.2.840.10008.1.2.4.90': 'JPEG 2000 Lossless',
+  '1.2.840.10008.1.2.4.91': 'JPEG 2000 Lossy',
+  '1.2.840.10008.1.2.5': 'RLE Lossless (PackBits)',
+};
+
+const DICOM_TAG_DICT: Record<string, { name: string; cat: DicomTagEntry['category'] }> = {
+  x00020010: { name: 'Transfer Syntax UID', cat: 'pixel' },
+  x00020012: { name: 'Implementation Class UID', cat: 'other' },
+  x00020013: { name: 'Implementation Version Name', cat: 'other' },
+  x00080005: { name: 'Specific Character Set', cat: 'other' },
+  x00080008: { name: 'Image Type', cat: 'acquisition' },
+  x00080016: { name: 'SOP Class UID', cat: 'other' },
+  x00080018: { name: 'SOP Instance UID', cat: 'other' },
+  x00080020: { name: 'Study Date', cat: 'patient' },
+  x00080021: { name: 'Series Date', cat: 'acquisition' },
+  x00080022: { name: 'Acquisition Date', cat: 'acquisition' },
+  x00080023: { name: 'Content Date', cat: 'acquisition' },
+  x00080030: { name: 'Study Time', cat: 'patient' },
+  x00080031: { name: 'Series Time', cat: 'acquisition' },
+  x00080032: { name: 'Acquisition Time', cat: 'acquisition' },
+  x00080050: { name: 'Accession Number', cat: 'patient' },
+  x00080060: { name: 'Modality', cat: 'acquisition' },
+  x00080070: { name: 'Manufacturer', cat: 'acquisition' },
+  x00080080: { name: 'Institution Name', cat: 'patient' },
+  x00080081: { name: 'Institution Address', cat: 'patient' },
+  x00080090: { name: 'Referring Physician Name', cat: 'patient' },
+  x00081010: { name: 'Station Name', cat: 'acquisition' },
+  x00081030: { name: 'Study Description', cat: 'patient' },
+  x0008103e: { name: 'Series Description', cat: 'acquisition' },
+  x00081090: { name: 'Manufacturer Model Name', cat: 'acquisition' },
+  x00100010: { name: 'Patient Name', cat: 'patient' },
+  x00100020: { name: 'Patient ID', cat: 'patient' },
+  x00100030: { name: 'Patient Birth Date', cat: 'patient' },
+  x00100040: { name: 'Patient Sex', cat: 'patient' },
+  x00101010: { name: 'Patient Age', cat: 'patient' },
+  x00101020: { name: 'Patient Size', cat: 'patient' },
+  x00101030: { name: 'Patient Weight', cat: 'patient' },
+  x00180010: { name: 'Contrast/Bolus Agent', cat: 'acquisition' },
+  x00180015: { name: 'Body Part Examined', cat: 'acquisition' },
+  x00180020: { name: 'Scanning Sequence (MR)', cat: 'acquisition' },
+  x00180021: { name: 'Sequence Variant (MR)', cat: 'acquisition' },
+  x00180022: { name: 'Scan Options', cat: 'acquisition' },
+  x00180023: { name: 'MR Acquisition Type', cat: 'acquisition' },
+  x00180024: { name: 'Sequence Name', cat: 'acquisition' },
+  x00180050: { name: 'Slice Thickness (mm)', cat: 'geometry' },
+  x00180060: { name: 'KVP (CT Peak Voltage)', cat: 'acquisition' },
+  x00180080: { name: 'Repetition Time TR (ms)', cat: 'acquisition' },
+  x00180081: { name: 'Echo Time TE (ms)', cat: 'acquisition' },
+  x00180082: { name: 'Inversion Time TI (ms)', cat: 'acquisition' },
+  x00180087: { name: 'Magnetic Field Strength (T)', cat: 'acquisition' },
+  x00180088: { name: 'Spacing Between Slices (mm)', cat: 'geometry' },
+  x00181020: { name: 'Software Versions', cat: 'acquisition' },
+  x00181030: { name: 'Protocol Name', cat: 'acquisition' },
+  x00181110: { name: 'Distance Source to Detector', cat: 'geometry' },
+  x00181111: { name: 'Distance Source to Patient', cat: 'geometry' },
+  x00181120: { name: 'Gantry/Detector Tilt', cat: 'geometry' },
+  x00181150: { name: 'Exposure Time (ms)', cat: 'acquisition' },
+  x00181151: { name: 'X-Ray Tube Current (mA)', cat: 'acquisition' },
+  x00181164: { name: 'Imager Pixel Spacing', cat: 'geometry' },
+  x00181210: { name: 'Convolution Kernel (CT)', cat: 'acquisition' },
+  x00181314: { name: 'Flip Angle (MR)', cat: 'acquisition' },
+  x00185100: { name: 'Patient Position', cat: 'geometry' },
+  x0020000d: { name: 'Study Instance UID', cat: 'patient' },
+  x0020000e: { name: 'Series Instance UID', cat: 'acquisition' },
+  x00200010: { name: 'Study ID', cat: 'patient' },
+  x00200011: { name: 'Series Number', cat: 'acquisition' },
+  x00200012: { name: 'Acquisition Number', cat: 'acquisition' },
+  x00200013: { name: 'Instance Number', cat: 'geometry' },
+  x00200020: { name: 'Patient Orientation', cat: 'geometry' },
+  x00200032: { name: 'Image Position (Patient)', cat: 'geometry' },
+  x00200037: { name: 'Image Orientation (Patient)', cat: 'geometry' },
+  x00200052: { name: 'Frame of Reference UID', cat: 'geometry' },
+  x00201040: { name: 'Position Reference Indicator', cat: 'geometry' },
+  x00201041: { name: 'Slice Location', cat: 'geometry' },
+  x00280002: { name: 'Samples per Pixel', cat: 'pixel' },
+  x00280004: { name: 'Photometric Interpretation', cat: 'pixel' },
+  x00280006: { name: 'Planar Configuration', cat: 'pixel' },
+  x00280008: { name: 'Number of Frames', cat: 'pixel' },
+  x00280010: { name: 'Rows', cat: 'pixel' },
+  x00280011: { name: 'Columns', cat: 'pixel' },
+  x00280030: { name: 'Pixel Spacing (mm)', cat: 'geometry' },
+  x00280100: { name: 'Bits Allocated', cat: 'pixel' },
+  x00280101: { name: 'Bits Stored', cat: 'pixel' },
+  x00280102: { name: 'High Bit', cat: 'pixel' },
+  x00280103: { name: 'Pixel Representation', cat: 'pixel' },
+  x00281050: { name: 'Window Center', cat: 'pixel' },
+  x00281051: { name: 'Window Width', cat: 'pixel' },
+  x00281052: { name: 'Rescale Intercept', cat: 'pixel' },
+  x00281053: { name: 'Rescale Slope', cat: 'pixel' },
+  x00281054: { name: 'Rescale Type', cat: 'pixel' },
+};
+
+export async function extractAllDicomTags(slice: DicomSliceRef): Promise<DicomTagEntry[]> {
+  const file = await slice.getFile();
+  const sliceBlob = file.slice(0, Math.min(file.size, 262144));
+  const bytes = new Uint8Array(await sliceBlob.arrayBuffer());
+
+  let dataSet: dicomParser.DataSet;
+  try {
+    dataSet = dicomParser.parseDicom(bytes, { untilTag: 'x7fe00010' });
+  } catch (err: unknown) {
+    const partial = (err as { dataSet?: dicomParser.DataSet })?.dataSet;
+    if (!partial) return [];
+    dataSet = partial;
+  }
+
+  const entries: DicomTagEntry[] = [];
+  for (const key of Object.keys(dataSet.elements).sort()) {
+    if (key === 'x7fe00010') continue;
+    const el = dataSet.elements[key];
+    if (!el || el.length > 4096) continue;
+
+    const group = key.slice(1, 5).toUpperCase();
+    const elem = key.slice(5, 9).toUpperCase();
+    const tagStr = `(${group},${elem})`;
+    const vr = el.vr || '';
+    const dict = DICOM_TAG_DICT[key.toLowerCase()];
+
+    let val = '';
+    try {
+      if (vr === 'US') {
+        val = String(dataSet.uint16(key) ?? '');
+      } else if (vr === 'SS') {
+        val = String(dataSet.int16(key) ?? '');
+      } else if (vr === 'UL') {
+        val = String(dataSet.uint32(key) ?? '');
+      } else if (vr === 'SL') {
+        val = String(dataSet.int32(key) ?? '');
+      } else if (vr === 'FL') {
+        val = String(dataSet.float(key) ?? '');
+      } else if (vr === 'FD') {
+        val = String(dataSet.double(key) ?? '');
+      } else if (vr === 'OB' || vr === 'OW' || vr === 'UN' || vr === 'SQ') {
+        val = `[${vr} · ${el.length} bytes]`;
+      } else {
+        const s = dataSet.string(key);
+        if (s !== undefined) {
+          val = s.replace(/\0/g, '').trim();
+        } else if (el.length === 2) {
+          val = String(dataSet.uint16(key) ?? '');
+        }
+      }
+    } catch {
+      val = `[binary · ${el.length} bytes]`;
+    }
+
+    if (key.toLowerCase() === 'x00020010' && TRANSFER_SYNTAX_NAMES[val]) {
+      val = `${val} (${TRANSFER_SYNTAX_NAMES[val]})`;
+    }
+
+    const isPrivate = parseInt(group, 16) % 2 === 1;
+    const defaultCat: DicomTagEntry['category'] =
+      group === '0010'
+        ? 'patient'
+        : group === '0018'
+          ? 'acquisition'
+          : group === '0020'
+            ? 'geometry'
+            : group === '0028'
+              ? 'pixel'
+              : 'other';
+
+    entries.push({
+      tag: tagStr,
+      rawKey: key,
+      vr: vr || '--',
+      name: dict?.name ?? (isPrivate ? 'Private Vendor Tag' : 'DICOM Element'),
+      value: val || '—',
+      category: dict?.cat ?? defaultCat,
+    });
+  }
+
+  return entries;
 }

@@ -27,8 +27,15 @@
 - [x] RadiAnt-style compact toolbar, Left/Middle/Right mouse-button tool bindings (`L`/`M`/`R` badges), per-panel header tabs (`Tab` maximize cycle), timepoint sync, scout reference lines, and 2D Orthogonal MPR.
 - [x] Court & Deposition Exhibit Mode (1-click PHI scrubber, custom case/panel banners, callout arrows, spinal level tags, 4K PNG/JPG export).
 - [x] Hidden-by-default On-Demand SRS–Schwab Spinopelvic drawer with zero mock values and a strict millimeter calibration gate.
-- [x] Installable Offline Desktop PWA (`manifest.webmanifest` + `sw.js` + `coi-serviceworker.js` + `192`/`512` icons) + executable `npm run test:preflight` gate.
+- [x] Installable Offline Desktop PWA (`manifest.webmanifest` + unified COOP/COEP `coi-serviceworker.js` + `192`/`512` icons) + executable `npm run test:preflight` gate.
 - [x] GitHub repository created (`alexmohit825/LexDICOM`), synchronized, and configured for GitHub Pages cloud deployment.
+
+## 3B. Completed Milestones (V2.0 — RadiAnt Parity + Tier 1 & Tier 2)
+- [x] **Unified Offline + COOP/COEP Service Worker:** Eliminated competing `/sw.js` root-path 404 and stale `lexdicom-icon.svg` precache failure; `coi-serviceworker.js` now provides both offline PWA caching and `SharedArrayBuffer` headers for Cornerstone3D JPEG 2000 WASM.
+- [x] **Hospital Archive & Multi-Frame Ingestion:** Added client-side `.ZIP` extraction (`fflate`) for PowerShare/Ambra/LifeImage archives and `(0028,0008)` `NumberOfFrames` multi-frame DICOM expansion (Enhanced MR/CT, DSA, fluoroscopy, cine).
+- [x] **RadiAnt Speed & Daily Ergonomics:** Added cached VOI-LUT canvas rendering, `React.memo` per-panel isolation, ±4-slice non-blocking background prefetching, Pointer Capture (zero stuck drags), automatic `A/P/L/R/H/F` anatomical edge markers, Rotate 90° (`Shift+R`), Flip H/V (`H`/`V`), Zoom-to-Cursor, `1:1` toggle, instant `0–6` W/L hotkeys, `Alt+Click` / `3D Jump` 3D Cursor slice localization, and individually selectable/draggable/deletable annotations (`Delete`).
+- [x] **3D Oblique MPR + MIP / MinIP / AVG Slabs:** Upgraded MPR to true LPS-normalized trilinear oblique resampling (works on native Axial, Sagittal, or Coronal stacks) with interactive crosshair dragging, rotatable oblique axes, adjustable `3–25 mm` MIP/MinIP/AVG slab thickness, direct canvas Right-drag W/L, and PNG snapshot export.
+- [x] **Searchable DICOM Tag Inspector (`T`) & `.lexcase.json` Session Save/Restore:** Added full header element inspector (magnet field strength, slice thickness, TR/TE, kVp, contrast, transfer syntax, TSV copy) and lightweight case session save/restore.
 
 ## 4. Environment & Cross-Machine Notes (`AMdesk` ↔ `Mobile1`)
 - **Zero Secrets Needed:** Runs 100% locally or on any browser. Local dev port `5179`, preview port `4179`.

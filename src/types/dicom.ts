@@ -3,6 +3,7 @@ export type ToolMode =
   | 'windowLevel'
   | 'pan'
   | 'zoom'
+  | 'cursor3d'
   | 'length'
   | 'angle'
   | 'cobb'
@@ -15,6 +16,8 @@ export type ToolMode =
 export type GridLayout = '1x1' | '1x2' | '2x2' | '2x3';
 
 export type OrientationPlane = 'SAGITTAL' | 'AXIAL' | 'CORONAL' | 'OBLIQUE' | 'PROJECTION';
+
+export type MprProjectionMode = 'MPR' | 'MIP' | 'MINIP' | 'AVG';
 
 export interface MouseButtonBindings {
   left: ToolMode;
@@ -33,6 +36,9 @@ export interface DicomSliceRef {
   studyInstanceUID: string;
   seriesInstanceUID: string;
   frameOfReferenceUID: string;
+  /** 0-based frame index for multi-frame DICOM objects (0028,0008) */
+  frameIndex?: number;
+  numberOfFrames?: number;
   instanceNumber: number;
   sliceLocation: number;
   normalPosition: number;
@@ -160,9 +166,13 @@ export interface ViewportState {
   zoom: number;
   panX: number;
   panY: number;
+  /** Clockwise rotation in degrees (0, 90, 180, 270) */
+  rotation: number;
+  flipH: boolean;
+  flipV: boolean;
   invert: boolean;
   exhibitBanner: string;
-  /** Manual pixel spacing override [rowMm, colMm] set via Known-Length Calibration */
+  /** Manual pixel spacing override [mm/px] set via Known-Length Calibration */
   manualCalibrationMmPerPx?: number;
   annotations: ViewportAnnotation[];
   schwabLandmarks: SchwabLandmarks;
@@ -176,4 +186,23 @@ export interface ExhibitConfig {
   annotationColor: string;
   activeSpineTag: string;
   showScoutLines: boolean;
+}
+
+export interface DicomTagEntry {
+  tag: string;       // e.g. "(0018,0050)"
+  rawKey: string;    // e.g. "x00180050"
+  vr: string;
+  name: string;
+  value: string;
+  category: 'patient' | 'acquisition' | 'geometry' | 'pixel' | 'other';
+}
+
+export interface LexCaseSession {
+  schema: 'lexdicom-case-v2';
+  savedAt: string;
+  gridLayout: GridLayout;
+  syncEnabled: boolean;
+  showTextOverlay: boolean;
+  exhibit: ExhibitConfig;
+  panels: ViewportState[];
 }

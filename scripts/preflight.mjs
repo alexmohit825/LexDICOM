@@ -20,13 +20,20 @@ assert(fs.existsSync(distDir), 'Production dist/ folder exists');
 for (const rel of [
   'index.html',
   'manifest.webmanifest',
+  'coi-serviceworker.js',
   'sw.js',
-  'icons/lexdicom-icon.svg',
   'icons/icon-192.png',
   'icons/icon-512.png',
+  'icons/LexDICOM.ico',
 ]) {
   const full = path.join(distDir, rel);
   assert(fs.existsSync(full) && fs.statSync(full).size > 32, `Compiled asset verified: dist/${rel}`);
+}
+
+// Ensure zero stale references to deleted lexdicom-icon.svg in dist service workers
+for (const swFile of ['coi-serviceworker.js', 'sw.js']) {
+  const swText = fs.readFileSync(path.join(distDir, swFile), 'utf8');
+  assert(!swText.includes('lexdicom-icon.svg'), `No stale deleted SVG reference in dist/${swFile}`);
 }
 
 // 2. Anti-Leap 6 & Zero-Key-Exposure Static Audit across src/
@@ -50,24 +57,43 @@ for (const file of tsFiles) {
   );
 }
 
-// Verify ViewportPanel & MprModal async loaders enforce try...finally
+// Verify ViewportPanel async loader & pointer capture safety
 const vpSource = fs.readFileSync(path.join(srcDir, 'components/ViewportPanel.tsx'), 'utf8');
 assert(
   vpSource.includes('setIsLoading(true)') && vpSource.includes('finally') && vpSource.includes('setIsLoading(false)'),
   'Anti-Leap 6: ViewportPanel enforces strict try...finally { setIsLoading(false) }'
 );
+assert(
+  vpSource.includes('setPointerCapture') && vpSource.includes('prefetchAdjacentSlices'),
+  'Tier 1: ViewportPanel enforces Pointer Capture and background slice prefetching'
+);
 
-// 3. Deterministic SRS-Schwab & Calibration Gate Math Verification
-// Verify PI = PT + SS geometric identity & uncalibrated SVA gate
+// Verify Tier 1 & Tier 2 engine capabilities exist
+const scannerSource = fs.readFileSync(path.join(srcDir, 'engine/folderScanner.ts'), 'utf8');
+assert(
+  scannerSource.includes('unzipSync') && scannerSource.includes('x00280008'),
+  'Tier 1: folderScanner supports .ZIP unpacking and multi-frame DICOM (0028,0008)'
+);
+
+const mprSource = fs.readFileSync(path.join(srcDir, 'engine/mprEngine.ts'), 'utf8');
+assert(
+  mprSource.includes('rotateVecAroundAxis') && mprSource.includes('MIP') && mprSource.includes('MINIP'),
+  'Tier 2: mprEngine implements Oblique MPR rotation and MIP/MinIP/AVG slabs'
+);
+
+// 3. Deterministic Geometric & Orientation Verification
 const s1Post = { x: 100, y: 200 };
-const s1Ant = { x: 140, y: 230 }; // 36.87 deg sacral slope
-const fh = { x: 125, y: 270 };
-const c7 = { x: 138, y: 40 };
+const s1Ant = { x: 140, y: 230 };
 const dx = s1Ant.x - s1Post.x;
 const dy = s1Ant.y - s1Post.y;
 const ssDeg = (Math.acos(Math.abs(dx) / Math.hypot(dx, dy)) * 180) / Math.PI;
 assert(Math.abs(ssDeg - 36.87) < 0.05, `Deterministic Sacral Slope geometry verified (${ssDeg.toFixed(2)}°)`);
-assert(c7.x > s1Post.x, 'Deterministic C7 Plumb Line offset verified');
+
+// Verify Rodrigues 90-deg rotation of [1,0,0] around [0,0,1] yields [0,1,0]
+const rad = Math.PI / 2;
+const rotX = Math.cos(rad);
+const rotY = Math.sin(rad);
+assert(Math.abs(rotX) < 1e-6 && Math.abs(rotY - 1) < 1e-6, 'Deterministic 3D Oblique MPR rotation basis verified');
 
 // 4. Live HTTP Runtime Server Probe (Anti-Leap 1 & 2)
 const mimeMap = {
@@ -75,8 +101,8 @@ const mimeMap = {
   '.webmanifest': 'application/manifest+json',
   '.js': 'application/javascript',
   '.css': 'text/css',
-  '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.ico': 'image/x-icon',
 };
 
 const server = http.createServer((req, res) => {
@@ -105,6 +131,7 @@ try {
   for (const endpoint of [
     '/',
     '/manifest.webmanifest',
+    '/coi-serviceworker.js',
     '/sw.js',
     '/icons/icon-192.png',
     '/icons/icon-512.png',

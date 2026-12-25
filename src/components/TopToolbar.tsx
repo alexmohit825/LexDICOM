@@ -7,16 +7,23 @@ import {
   Crosshair,
   Download,
   Eye,
+  FileCode2,
+  FlipHorizontal2,
+  FlipVertical2,
   FolderOpen,
+  FolderUp,
   Grid2x2,
   Hand,
   Layers,
   Link2,
+  LocateFixed,
   Maximize2,
   Play,
   Pause,
   RotateCcw,
+  RotateCw,
   Ruler,
+  Save,
   Scale,
   ShieldCheck,
   Sliders,
@@ -43,9 +50,17 @@ interface TopToolbarProps {
   onLoadSampleCase: () => void;
   onApplyPreset: (wc: number, ww: number) => void;
   onToggleInvert: () => void;
+  onRotate90: () => void;
+  onFlipH: () => void;
+  onFlipV: () => void;
+  onToggleActualSize: () => void;
   onResetViewport: () => void;
   onOpenMpr: () => void;
   canOpenMpr: boolean;
+  onOpenTags: () => void;
+  canOpenTags: boolean;
+  onSaveSession: () => void;
+  onLoadSession: () => void;
   exhibit: ExhibitConfig;
   onChangeExhibit: (patch: Partial<ExhibitConfig>) => void;
   onExportExhibit: (format: 'png' | 'jpeg') => void;
@@ -60,14 +75,14 @@ const SPINE_LEVELS = [
   'T11-T12', 'T12-L1', 'L1-L2', 'L2-L3', 'L3-L4', 'L4-L5', 'L5-S1',
 ];
 
-const WL_PRESETS = [
-  { label: 'Auto Slice', wc: -99999, ww: -99999 },
-  { label: 'CT Spine Bone (1800 / 400)', wc: 400, ww: 1800 },
-  { label: 'CT Soft Tissue (350 / 50)', wc: 50, ww: 350 },
-  { label: 'CT Brain (80 / 40)', wc: 40, ww: 80 },
-  { label: 'CT Angio (600 / 200)', wc: 200, ww: 600 },
-  { label: 'CT Lung (1500 / -600)', wc: -600, ww: 1500 },
-  { label: 'MR Spine T2 (900 / 450)', wc: 450, ww: 900 },
+export const WL_PRESETS = [
+  { key: '0', label: 'Auto Slice (0)', wc: -99999, ww: -99999 },
+  { key: '1', label: '1 · CT Spine Bone (1800 / 400)', wc: 400, ww: 1800 },
+  { key: '2', label: '2 · CT Soft Tissue (350 / 50)', wc: 50, ww: 350 },
+  { key: '3', label: '3 · CT Brain (80 / 40)', wc: 40, ww: 80 },
+  { key: '4', label: '4 · CT Angio (600 / 200)', wc: 200, ww: 600 },
+  { key: '5', label: '5 · CT Lung (1500 / -600)', wc: -600, ww: 1500 },
+  { key: '6', label: '6 · MR Spine T2 (900 / 450)', wc: 450, ww: 900 },
 ];
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
@@ -86,9 +101,17 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onLoadSampleCase,
   onApplyPreset,
   onToggleInvert,
+  onRotate90,
+  onFlipH,
+  onFlipV,
+  onToggleActualSize,
   onResetViewport,
   onOpenMpr,
   canOpenMpr,
+  onOpenTags,
+  canOpenTags,
+  onSaveSession,
+  onLoadSession,
   exhibit,
   onChangeExhibit,
   onExportExhibit,
@@ -149,7 +172,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   return (
     <header className="top-chrome">
       <div className="radiant-toolbar">
-        {/* Brand + Group 1: Chaotic Folder Ingestion & Multi-Panel Grid */}
+        {/* Group 1: Chaotic Folder / ZIP Ingestion & Multi-Panel Grid */}
         <div className="toolbar-group">
           <div className="brand-mark" title="LexDICOM — Local-First Medicolegal DICOM Workstation">
             <Layers size={18} className="brand-icon" />
@@ -160,9 +183,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className="tool-btn primary-ingest"
             onClick={onOpenFolder}
-            title="Recursively scan an entire unsorted legal-firm DICOM folder (Ctrl+O)"
+            title="Recursively scan an entire unsorted legal-firm DICOM folder"
           >
-            <FolderOpen size={16} />
+            <FolderOpen size={15} />
             <span className="tool-label">Open Folder</span>
           </button>
 
@@ -170,9 +193,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className="tool-btn"
             onClick={onOpenFiles}
-            title="Open individual DICOM files"
+            title="Open DICOM files or PowerShare/Ambra .zip archives"
           >
-            <span className="tool-label">+ Files</span>
+            <span className="tool-label">+ Files/ZIP</span>
           </button>
 
           <button
@@ -181,14 +204,14 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onLoadSampleCase}
             title="Load built-in Multi-Timepoint Lumbar MRI + Standing Spine X-Ray verification case"
           >
-            <Sparkles size={15} />
-            <span className="tool-label">Sample Case</span>
+            <Sparkles size={14} />
+            <span className="tool-label">Sample</span>
           </button>
 
           <div className="toolbar-divider" />
 
           <div className="layout-pill-group" role="group" aria-label="Viewport Grid Split">
-            <Grid2x2 size={15} className="muted-icon" />
+            <Grid2x2 size={14} className="muted-icon" />
             {(['1x1', '1x2', '2x2', '2x3'] as GridLayout[]).map((g) => (
               <button
                 key={g}
@@ -208,7 +231,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onToggleSync}
             title="Synchronize longitudinal slice scrolling across matching planes"
           >
-            <Link2 size={15} />
+            <Link2 size={14} />
             <span className="tool-label">Sync</span>
           </button>
 
@@ -218,7 +241,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={() => onChangeExhibit({ showScoutLines: !exhibit.showScoutLines })}
             title="Toggle 3D Sagittal ↔ Axial Scout Cross-Reference Lines"
           >
-            <Crosshair size={15} />
+            <Crosshair size={14} />
             <span className="tool-label">Scout</span>
           </button>
 
@@ -226,24 +249,26 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className={`tool-btn ${showTextOverlay ? 'active' : ''}`}
             onClick={onToggleTextOverlay}
-            title="Toggle DICOM Corner Overlays (A)"
+            title="Toggle DICOM Overlays & A/P/L/R/H/F Orientation Markers (A)"
           >
-            <Eye size={15} />
+            <Eye size={14} />
             <span className="tool-label">A</span>
           </button>
         </div>
 
-        {/* Group 2: RadiAnt Simultaneous Mouse-Mapped Tools & ROI Calipers */}
+        {/* Group 2: RadiAnt Mouse-Mapped Tools, Orientation, Presets & Calipers */}
         <div className="toolbar-group">
-          {renderToolBtn('stackScroll', 'Browse', <Layers size={15} />, 'B')}
-          {renderToolBtn('windowLevel', 'W/L', <SunMedium size={15} />, 'W')}
-          {renderToolBtn('pan', 'Pan', <Hand size={15} />, 'P')}
-          {renderToolBtn('zoom', 'Zoom', <ZoomIn size={15} />, 'Z')}
+          {renderToolBtn('stackScroll', 'Browse', <Layers size={14} />, 'B')}
+          {renderToolBtn('windowLevel', 'W/L', <SunMedium size={14} />, 'W')}
+          {renderToolBtn('pan', 'Pan', <Hand size={14} />, 'P')}
+          {renderToolBtn('zoom', 'Zoom', <ZoomIn size={14} />, 'Z')}
+          {renderToolBtn('cursor3d', '3D Jump', <LocateFixed size={14} />, 'Alt+Click')}
 
           <select
             className="wl-preset-select"
             aria-label="Window/Level Presets"
             defaultValue=""
+            title="Instant RadiAnt Presets (Keys 1-6, 0 for Auto)"
             onChange={(e) => {
               const idx = Number(e.target.value);
               if (!Number.isNaN(idx) && WL_PRESETS[idx]) {
@@ -253,7 +278,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             }}
           >
             <option value="" disabled>
-              WW/WL Presets…
+              Presets (1–6)…
             </option>
             {WL_PRESETS.map((p, idx) => (
               <option key={p.label} value={idx}>
@@ -264,33 +289,63 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
           <button
             type="button"
+            className="tool-btn icon-only"
+            onClick={onRotate90}
+            title="Rotate 90° Clockwise (Shift+R)"
+          >
+            <RotateCw size={14} />
+          </button>
+          <button
+            type="button"
+            className="tool-btn icon-only"
+            onClick={onFlipH}
+            title="Flip Horizontal (H)"
+          >
+            <FlipHorizontal2 size={14} />
+          </button>
+          <button
+            type="button"
+            className="tool-btn icon-only"
+            onClick={onFlipV}
+            title="Flip Vertical (V)"
+          >
+            <FlipVertical2 size={14} />
+          </button>
+          <button
+            type="button"
             className="tool-btn"
+            onClick={onToggleActualSize}
+            title="Toggle 1:1 Actual Pixel Size vs Fit-to-Window"
+          >
+            <span className="tool-label">1:1</span>
+          </button>
+          <button
+            type="button"
+            className="tool-btn icon-only"
             onClick={onToggleInvert}
             title="Invert Grayscale Polarity (I)"
           >
             <Sliders size={14} />
-            <span className="tool-label">Invert</span>
           </button>
-
           <button
             type="button"
-            className="tool-btn"
+            className="tool-btn icon-only"
             onClick={onResetViewport}
-            title="Reset Active Panel Zoom, Pan & Window/Level (R)"
+            title="Reset Active Panel Zoom, Pan, Rotate, Flip & W/L (R)"
           >
             <RotateCcw size={14} />
           </button>
 
           <div className="toolbar-divider" />
 
-          {renderToolBtn('length', 'Ruler', <Ruler size={15} />, 'L')}
-          {renderToolBtn('angle', 'Angle', <Compass size={15} />)}
-          {renderToolBtn('cobb', 'Cobb', <Activity size={15} />, 'C')}
-          {renderToolBtn('ellipse', 'ROI', <Circle size={14} />)}
-          {renderToolBtn('probe', 'HU', <Crosshair size={14} />)}
+          {renderToolBtn('length', 'Ruler', <Ruler size={14} />, 'L')}
+          {renderToolBtn('angle', 'Angle', <Compass size={14} />)}
+          {renderToolBtn('cobb', 'Cobb', <Activity size={14} />, 'C')}
+          {renderToolBtn('ellipse', 'ROI', <Circle size={13} />)}
+          {renderToolBtn('probe', 'HU', <Crosshair size={13} />)}
         </div>
 
-        {/* Group 3: Volumetric MPR, Courtroom Exhibit Studio & On-Demand SRS-Schwab */}
+        {/* Group 3: Oblique MPR/MIP, Tags, Case Sessions, Exhibit Studio & SRS-Schwab */}
         <div className="toolbar-group">
           <button
             type="button"
@@ -299,12 +354,23 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onOpenMpr}
             title={
               canOpenMpr
-                ? 'Launch 3-Plane Orthogonal MPR Reconstruction for active volumetric series'
-                : 'Select a volumetric multi-slice CT/MR series (>=8 slices) to enable MPR'
+                ? 'Launch 3D Oblique MPR + MIP/MinIP/Avg Slab Reconstruction'
+                : 'Select a volumetric multi-slice CT/MR series (>=8 slices) to enable Oblique MPR'
             }
           >
             <Maximize2 size={14} />
-            <span className="tool-label">MPR</span>
+            <span className="tool-label">MPR/MIP</span>
+          </button>
+
+          <button
+            type="button"
+            className="tool-btn"
+            disabled={!canOpenTags}
+            onClick={onOpenTags}
+            title="Inspect searchable DICOM Header Tags (Magnet Field, Slice Thickness, Dates, Contrast) (T)"
+          >
+            <FileCode2 size={14} />
+            <span className="tool-label">Tags</span>
           </button>
 
           <button
@@ -314,7 +380,24 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             title="Cine Loop Stack Playback (Space)"
           >
             {cinePlaying ? <Pause size={14} /> : <Play size={14} />}
-            <span className="tool-label">Cine</span>
+          </button>
+
+          <button
+            type="button"
+            className="tool-btn icon-only"
+            onClick={onSaveSession}
+            title="Save Case Session (.lexcase.json — preserves layout, W/L, annotations, banners & Schwab landmarks)"
+          >
+            <Save size={14} />
+          </button>
+
+          <button
+            type="button"
+            className="tool-btn icon-only"
+            onClick={onLoadSession}
+            title="Restore Saved Case Session (.lexcase.json)"
+          >
+            <FolderUp size={14} />
           </button>
 
           <button
@@ -323,8 +406,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={() => onChangeExhibit({ enabled: !exhibit.enabled })}
             title="Toggle Court & Deposition Exhibit Mode (PHI Scrubber, Banners, Callouts & 4K Export)"
           >
-            <ShieldCheck size={15} />
-            <span className="tool-label">Exhibit Mode</span>
+            <ShieldCheck size={14} />
+            <span className="tool-label">Exhibit</span>
           </button>
 
           <button
@@ -333,8 +416,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onToggleSchwab}
             title="Toggle On-Demand SRS-Schwab & Spinopelvic Deformity Drawer"
           >
-            <Scale size={15} />
-            <span className="tool-label">SRS–Schwab</span>
+            <Scale size={14} />
+            <span className="tool-label">Schwab</span>
           </button>
 
           {installPromptAvailable && (
@@ -345,13 +428,13 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               title="Install LexDICOM to Windows Taskbar / Desktop for standalone offline use"
             >
               <Download size={14} />
-              <span className="tool-label">Install App</span>
+              <span className="tool-label">Install</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Slim Context-Sensitive Courtroom Exhibit Ribbon (Hidden Unless Exhibit Mode Active) */}
+      {/* Slim Context-Sensitive Courtroom Exhibit Ribbon */}
       {exhibit.enabled && (
         <div className="exhibit-ribbon">
           <label className="exhibit-check">
@@ -381,7 +464,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
           <div className="toolbar-divider" />
 
-          {renderToolBtn('arrow', 'Callout Arrow', <ArrowUpRight size={15} />)}
+          {renderToolBtn('arrow', 'Callout Arrow', <ArrowUpRight size={14} />)}
           {renderToolBtn('spineLabel', 'Spine Level', <Tag size={14} />)}
 
           <select

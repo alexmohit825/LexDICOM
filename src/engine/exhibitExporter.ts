@@ -8,9 +8,9 @@ import {
   ViewportAnnotation,
   ViewportState,
 } from '../types/dicom';
-import { decodeDicomSlice, renderSliceToImageData } from './dicomDecoder';
+import { decodeDicomSlice, getRenderedSliceCanvas } from './dicomDecoder';
 import { computeSchwabMetrics } from './schwabMath';
-import { computeScoutIntersectionLine } from './scoutGeometry';
+import { computeOrientationEdgeLabels, computeScoutIntersectionLine } from './scoutGeometry';
 
 export interface PanelRenderBundle {
   panel: ViewportState;
@@ -19,6 +19,111 @@ export interface PanelRenderBundle {
   slice: DicomSliceRef | null;
   decoded: DecodedSlice | null;
   scoutLines: { p1: Point2D; p2: Point2D; label: string }[];
+  selectedAnnotationId?: string | null;
+  cursor3dPoint?: Point2D | null;
+}
+
+export interface ViewportTransform {
+  bannerHeight: number;
+  viewY: number;
+  viewH: number;
+  drawW: number;
+  drawH: number;
+  centerX: number;
+  centerY: number;
+  rad: number;
+  flipH: boolean;
+  flipV: boolean;
+  baseScale: number;
+  physWidth: number;
+  physHeight: number;
+  imgToScreen: (pt: Point2D) => Point2D;
+  screenToImg: (sx: number, sy: number) => Point2D;
+}
+
+/**
+ * Unified affine transform shared identically by live interactive ViewportPanel
+ * (pointer hit-testing, editable handles, zoom-to-cursor, 3D cursor) and 4K Exhibit Exporter.
+ */
+export function computeViewportTransform(
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+  decoded: DecodedSlice,
+  slice: DicomSliceRef,
+  panel: ViewportState,
+  exhibitEnabled: boolean,
+  scaleFactor = 1
+): ViewportTransform {
+  const bannerHeight = exhibitEnabled || panel.exhibitBanner ? Math.round(32 * scaleFactor) : 0;
+  const viewY = boxY + bannerHeight;
+  const viewH = Math.max(40, boxH - bannerHeight);
+
+  const psRow = panel.manualCalibrationMmPerPx ?? slice.pixelSpacing?.[0] ?? 1;
+  const psCol = panel.manualCalibrationMmPerPx ?? slice.pixelSpacing?.[1] ?? 1;
+  const physWidth = decoded.columns * psCol;
+  const physHeight = decoded.rows * psRow;
+
+  const rotDeg = panel.rotation || 0;
+  const isQuarterTurn = (((Math.round(rotDeg / 90) % 2) + 2) % 2) === 1;
+  const fitW = isQuarterTurn ? physHeight : physWidth;
+  const fitH = isQuarterTurn ? physWidth : physHeight;
+
+  const baseScale = Math.min(boxW / fitW, viewH / fitH) * 0.94;
+  const effScale = baseScale * panel.zoom;
+  const drawW = physWidth * effScale;
+  const drawH = physHeight * effScale;
+
+  const centerX = boxX + boxW / 2 + panel.panX * scaleFactor;
+  const centerY = viewY + viewH / 2 + panel.panY * scaleFactor;
+  const rad = (rotDeg * Math.PI) / 180;
+  const cosR = Math.cos(rad);
+  const sinR = Math.sin(rad);
+  const flipH = Boolean(panel.flipH);
+  const flipV = Boolean(panel.flipV);
+  const sxSign = flipH ? -1 : 1;
+  const sySign = flipV ? -1 : 1;
+
+  const imgToScreen = (pt: Point2D): Point2D => {
+    const lx = (pt.x / decoded.columns - 0.5) * drawW * sxSign;
+    const ly = (pt.y / decoded.rows - 0.5) * drawH * sySign;
+    return {
+      x: centerX + lx * cosR - ly * sinR,
+      y: centerY + lx * sinR + ly * cosR,
+    };
+  };
+
+  const screenToImg = (sx: number, sy: number): Point2D => {
+    const rx = sx - centerX;
+    const ry = sy - centerY;
+    const lx = rx * cosR + ry * sinR;
+    const ly = -rx * sinR + ry * cosR;
+    const ux = lx * sxSign;
+    const uy = ly * sySign;
+    return {
+      x: (ux / drawW + 0.5) * decoded.columns,
+      y: (uy / drawH + 0.5) * decoded.rows,
+    };
+  };
+
+  return {
+    bannerHeight,
+    viewY,
+    viewH,
+    drawW,
+    drawH,
+    centerX,
+    centerY,
+    rad,
+    flipH,
+    flipV,
+    baseScale,
+    physWidth,
+    physHeight,
+    imgToScreen,
+    screenToImg,
+  };
 }
 
 export function computeEllipseStats(
@@ -71,7 +176,8 @@ function drawPillText(
   x: number,
   y: number,
   fgColor: string,
-  fontPx: number
+  fontPx: number,
+  highlighted = false
 ): void {
   ctx.save();
   ctx.font = `600 ${fontPx}px "Inter", "Segoe UI", system-ui, sans-serif`;
@@ -81,15 +187,15 @@ function drawPillText(
   const w = metrics.width + padX * 2;
   const h = fontPx + padY * 2;
 
-  ctx.fillStyle = 'rgba(7, 10, 18, 0.86)';
-  ctx.strokeStyle = fgColor;
-  ctx.lineWidth = Math.max(1.5, fontPx * 0.1);
+  ctx.fillStyle = highlighted ? 'rgba(14, 116, 144, 0.92)' : 'rgba(7, 10, 18, 0.86)';
+  ctx.strokeStyle = highlighted ? '#ffffff' : fgColor;
+  ctx.lineWidth = Math.max(1.5, fontPx * 0.11);
   ctx.beginPath();
   ctx.roundRect(x - padX, y - fontPx - padY + 2, w, h, Math.round(fontPx * 0.35));
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = fgColor;
+  ctx.fillStyle = highlighted ? '#ffffff' : fgColor;
   ctx.fillText(text, x, y);
   ctx.restore();
 }
@@ -143,7 +249,7 @@ export function renderPanelToContext(
   showTextOverlay: boolean,
   scaleFactor = 1
 ): void {
-  const { panel, study, series, slice, decoded, scoutLines } = bundle;
+  const { panel, study, series, slice, decoded, scoutLines, selectedAnnotationId, cursor3dPoint } = bundle;
 
   ctx.save();
   ctx.beginPath();
@@ -158,43 +264,35 @@ export function renderPanelToContext(
     return;
   }
 
-  const bannerHeight = exhibit.enabled || panel.exhibitBanner ? Math.round(32 * scaleFactor) : 0;
-  const viewY = boxY + bannerHeight;
-  const viewH = Math.max(40, boxH - bannerHeight);
+  const tf = computeViewportTransform(
+    boxX,
+    boxY,
+    boxW,
+    boxH,
+    decoded,
+    slice,
+    panel,
+    exhibit.enabled,
+    scaleFactor
+  );
+  const { bannerHeight, viewY, drawW, drawH, centerX, centerY, rad, flipH, flipV, imgToScreen } = tf;
 
-  // Compute physical aspect-corrected image transform
-  const psRow = panel.manualCalibrationMmPerPx ?? slice.pixelSpacing?.[0] ?? 1;
-  const psCol = panel.manualCalibrationMmPerPx ?? slice.pixelSpacing?.[1] ?? 1;
-  const physWidth = decoded.columns * psCol;
-  const physHeight = decoded.rows * psRow;
-
-  const baseScale = Math.min(boxW / physWidth, viewH / physHeight) * 0.94;
-  const effScale = baseScale * panel.zoom;
-  const drawW = physWidth * effScale;
-  const drawH = physHeight * effScale;
-  const originX = boxX + (boxW - drawW) / 2 + panel.panX * scaleFactor;
-  const originY = viewY + (viewH - drawH) / 2 + panel.panY * scaleFactor;
-
-  const imgToScreen = (pt: Point2D): Point2D => ({
-    x: originX + (pt.x / decoded.columns) * drawW,
-    y: originY + (pt.y / decoded.rows) * drawH,
-  });
-
-  // Render DICOM VOI-LUT slice onto offscreen canvas then draw smoothly
-  const imgData = renderSliceToImageData(
+  // Use cached VOI-LUT offscreen canvas (eliminates CPU pixel loop during pan/zoom/annotations)
+  const srcCanvas = getRenderedSliceCanvas(
     decoded,
     panel.windowCenter,
     panel.windowWidth,
     panel.invert
   );
-  const srcCanvas = document.createElement('canvas');
-  srcCanvas.width = decoded.columns;
-  srcCanvas.height = decoded.rows;
-  srcCanvas.getContext('2d')!.putImageData(imgData, 0, 0);
 
+  ctx.save();
+  ctx.translate(centerX, centerY);
+  if (rad !== 0) ctx.rotate(rad);
+  if (flipH || flipV) ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(srcCanvas, originX, originY, drawW, drawH);
+  ctx.drawImage(srcCanvas, -drawW / 2, -drawH / 2, drawW, drawH);
+  ctx.restore();
 
   const lw = Math.max(1.8, 2.0 * scaleFactor);
   const fontPx = Math.round(12.5 * scaleFactor);
@@ -218,20 +316,43 @@ export function renderPanelToContext(
     }
   }
 
+  // 1b. 3D Cursor Target Reticle (brief cyan localization marker when jumping via Alt+Click / 3D Cursor)
+  if (cursor3dPoint) {
+    const sp = imgToScreen(cursor3dPoint);
+    ctx.save();
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.8 * scaleFactor;
+    const r = 14 * scaleFactor;
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+    ctx.moveTo(sp.x - r * 1.5, sp.y);
+    ctx.lineTo(sp.x - r * 0.4, sp.y);
+    ctx.moveTo(sp.x + r * 0.4, sp.y);
+    ctx.lineTo(sp.x + r * 1.5, sp.y);
+    ctx.moveTo(sp.x, sp.y - r * 1.5);
+    ctx.lineTo(sp.x, sp.y - r * 0.4);
+    ctx.moveTo(sp.x, sp.y + r * 0.4);
+    ctx.lineTo(sp.x, sp.y + r * 1.5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // 2. Effective millimeter calibration check
   const calRowMm = panel.manualCalibrationMmPerPx ?? slice.pixelSpacing?.[0];
   const calColMm = panel.manualCalibrationMmPerPx ?? slice.pixelSpacing?.[1];
   const hasCalibratedMm = Boolean(calRowMm && calColMm);
 
-  // 3. Vector Annotations & Courtroom Callouts
+  // 3. Vector Annotations & Courtroom Callouts (with interactive selection handles)
   const sliceAnnotations: ViewportAnnotation[] = panel.annotations.filter(
     (a) => a.sliceId === slice.id
   );
   for (const ann of sliceAnnotations) {
+    const isSel = selectedAnnotationId === ann.id;
     const pts = ann.points.map(imgToScreen);
-    ctx.strokeStyle = ann.color;
-    ctx.fillStyle = ann.color;
-    ctx.lineWidth = lw;
+    const drawColor = isSel ? '#38bdf8' : ann.color;
+    ctx.strokeStyle = drawColor;
+    ctx.fillStyle = drawColor;
+    ctx.lineWidth = isSel ? lw * 1.4 : lw;
 
     if ((ann.type === 'length' || ann.type === 'calibrate') && pts.length >= 2) {
       ctx.beginPath();
@@ -240,7 +361,7 @@ export function renderPanelToContext(
       ctx.stroke();
       for (const p of pts) {
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 3.5 * scaleFactor, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, (isSel ? 5 : 3.5) * scaleFactor, 0, Math.PI * 2);
         ctx.fill();
       }
       const dxPx = ann.points[1].x - ann.points[0].x;
@@ -257,7 +378,8 @@ export function renderPanelToContext(
         (pts[0].x + pts[1].x) / 2 + 6 * scaleFactor,
         (pts[0].y + pts[1].y) / 2 - 6 * scaleFactor,
         ann.color,
-        fontPx
+        fontPx,
+        isSel
       );
     } else if (ann.type === 'angle' && pts.length >= 2) {
       ctx.beginPath();
@@ -279,7 +401,7 @@ export function renderPanelToContext(
           Math.max(-1, (u.x * v.x + u.y * v.y) / Math.max(1e-6, Math.hypot(u.x, u.y) * Math.hypot(v.x, v.y)))
         );
         const deg = ((Math.acos(cosA) * 180) / Math.PI).toFixed(1);
-        drawPillText(ctx, `${deg}°`, pts[1].x + 8 * scaleFactor, pts[1].y - 6 * scaleFactor, ann.color, fontPx);
+        drawPillText(ctx, `${deg}°`, pts[1].x + 8 * scaleFactor, pts[1].y - 6 * scaleFactor, ann.color, fontPx, isSel);
       }
     } else if (ann.type === 'cobb' && pts.length >= 2) {
       ctx.beginPath();
@@ -307,7 +429,8 @@ export function renderPanelToContext(
           (pts[1].x + pts[3].x) / 2 + 8 * scaleFactor,
           (pts[1].y + pts[3].y) / 2,
           ann.color,
-          fontPx
+          fontPx,
+          isSel
         );
       }
     } else if (ann.type === 'ellipse' && pts.length >= 2) {
@@ -326,7 +449,8 @@ export function renderPanelToContext(
         cx + rx + 6 * scaleFactor,
         cy,
         ann.color,
-        Math.round(11.5 * scaleFactor)
+        Math.round(11.5 * scaleFactor),
+        isSel
       );
     } else if (ann.type === 'probe' && pts.length >= 1) {
       const px = Math.min(decoded.columns - 1, Math.max(0, Math.round(ann.points[0].x)));
@@ -342,11 +466,11 @@ export function renderPanelToContext(
         pts[0].x + 8 * scaleFactor,
         pts[0].y - 6 * scaleFactor,
         ann.color,
-        fontPx
+        fontPx,
+        isSel
       );
     } else if (ann.type === 'arrow' && pts.length >= 2) {
-      // Tail = pts[0], Arrowhead Tip = pts[1] pointing directly at pathology
-      drawArrowSegment(ctx, pts[0], pts[1], ann.color, Math.max(2.5, 2.8 * scaleFactor));
+      drawArrowSegment(ctx, pts[0], pts[1], drawColor, Math.max(2.5, 2.8 * scaleFactor));
       if (ann.label) {
         drawPillText(
           ctx,
@@ -354,7 +478,8 @@ export function renderPanelToContext(
           pts[0].x,
           pts[0].y - 8 * scaleFactor,
           ann.color,
-          Math.round(13 * scaleFactor)
+          Math.round(13 * scaleFactor),
+          isSel
         );
       }
     } else if (ann.type === 'spineLabel' && pts.length >= 1) {
@@ -364,12 +489,28 @@ export function renderPanelToContext(
         pts[0].x,
         pts[0].y,
         ann.color,
-        Math.round(13 * scaleFactor)
+        Math.round(13 * scaleFactor),
+        isSel
       );
+    }
+
+    // Draw interactive white/cyan endpoint grab handles when selected
+    if (isSel) {
+      for (const p of pts) {
+        ctx.save();
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#0284c7';
+        ctx.lineWidth = 2 * scaleFactor;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 5.5 * scaleFactor, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
     }
   }
 
-  // 4. SRS-Schwab Geometric Landmarks & Plumb Line Overlay (if any placed on this panel)
+  // 4. SRS-Schwab Geometric Landmarks & Plumb Line Overlay
   const lm = panel.schwabLandmarks;
   const drawEndplate = (a?: Point2D, b?: Point2D, color = '#38bdf8', tag?: string) => {
     if (!a) return;
@@ -429,7 +570,6 @@ export function renderPanelToContext(
     ctx.arc(sc7.x, sc7.y, 4.5 * scaleFactor, 0, Math.PI * 2);
     ctx.fill();
 
-    // Vertical C7 Plumb Line
     const bottomY = lm.s1Post ? imgToScreen(lm.s1Post).y + 18 * scaleFactor : boxY + boxH - 24 * scaleFactor;
     ctx.setLineDash([6 * scaleFactor, 4 * scaleFactor]);
     ctx.beginPath();
@@ -453,7 +593,7 @@ export function renderPanelToContext(
     }
   }
 
-  // 5. Courtroom Exhibit Top Banner (if enabled or custom banner present)
+  // 5. Courtroom Exhibit Top Banner
   const activeBanner =
     panel.exhibitBanner ||
     (exhibit.enabled && study
@@ -483,7 +623,7 @@ export function renderPanelToContext(
     ctx.textBaseline = 'alphabetic';
   }
 
-  // 6. RadiAnt DICOM Corner Overlays (with 1-Click PHI Scrubber compliance)
+  // 6. RadiAnt DICOM Corner Overlays + Automatic A/P/L/R/H/F Orientation Edge Markers
   if (showTextOverlay && study && series) {
     const pad = Math.round(10 * scaleFactor);
     const smallFont = Math.round(11 * scaleFactor);
@@ -494,7 +634,6 @@ export function renderPanelToContext(
     ctx.shadowBlur = 3 * scaleFactor;
 
     const topY = viewY + pad + smallFont;
-    // Top-Left: Patient & Study
     const tlLines = exhibit.scrubPhi
       ? [
           exhibit.caseCaption || 'REDACTED EXHIBIT',
@@ -507,22 +646,30 @@ export function renderPanelToContext(
           `${study.studyDateFormatted} · ${series.seriesDescription}`,
         ];
 
-    const tlMaxW = Math.max(80, boxW * 0.58 - pad);
+    const tlMaxW = Math.max(80, boxW * 0.56 - pad);
     tlLines.forEach((line, idx) => {
       ctx.fillText(line, boxX + pad, topY + idx * lineH, tlMaxW);
     });
 
-    // Top-Right: Institution (hidden when PHI scrubbed) + Orientation
+    const rotNote = [
+      panel.rotation ? `${panel.rotation}°` : '',
+      panel.flipH ? 'FlipH' : '',
+      panel.flipV ? 'FlipV' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     const trLines = exhibit.scrubPhi
-      ? [`Plane: ${series.orientationPlane}`]
-      : [study.institutionName || 'Local DICOM Archive', `Plane: ${series.orientationPlane}`];
-    const trMaxW = Math.max(60, boxW * 0.38 - pad);
+      ? [`Plane: ${series.orientationPlane}${rotNote ? ` · ${rotNote}` : ''}`]
+      : [
+          study.institutionName || 'Local DICOM Archive',
+          `Plane: ${series.orientationPlane}${rotNote ? ` · ${rotNote}` : ''}`,
+        ];
+    const trMaxW = Math.max(60, boxW * 0.36 - pad);
     ctx.textAlign = 'right';
     trLines.forEach((line, idx) => {
       ctx.fillText(line, boxX + boxW - pad, topY + idx * lineH, trMaxW);
     });
 
-    // Bottom-Left: Slice & Geometry
     ctx.textAlign = 'left';
     const botY = boxY + boxH - pad;
     ctx.fillText(
@@ -540,7 +687,6 @@ export function renderPanelToContext(
       botY
     );
 
-    // Bottom-Right: WW/WL & Zoom
     ctx.textAlign = 'right';
     ctx.fillText(
       `WL: ${Math.round(panel.windowCenter)} WW: ${Math.round(panel.windowWidth)}`,
@@ -548,11 +694,28 @@ export function renderPanelToContext(
       botY - lineH
     );
     ctx.fillText(`Zoom: ${Math.round(panel.zoom * 100)}%`, boxX + boxW - pad, botY);
+
+    // RadiAnt Anatomical Edge Orientation Markers (A / P / L / R / H / F)
+    const edgeLabels = computeOrientationEdgeLabels(slice, panel.rotation || 0, Boolean(panel.flipH), Boolean(panel.flipV));
+    if (edgeLabels) {
+      const markerFont = Math.round(13.5 * scaleFactor);
+      ctx.font = `700 ${markerFont}px "JetBrains Mono", "Consolas", monospace`;
+      ctx.fillStyle = '#38bdf8';
+      const midX = boxX + boxW / 2;
+      const midY = viewY + (boxH - bannerHeight) / 2;
+      ctx.textAlign = 'center';
+      ctx.fillText(edgeLabels.top, midX, viewY + pad + markerFont);
+      ctx.fillText(edgeLabels.bottom, midX, boxY + boxH - pad);
+      ctx.textAlign = 'left';
+      ctx.fillText(edgeLabels.left, boxX + pad, midY + markerFont * 0.35);
+      ctx.textAlign = 'right';
+      ctx.fillText(edgeLabels.right, boxX + boxW - pad - 14 * scaleFactor, midY + markerFont * 0.35);
+    }
+
     ctx.textAlign = 'left';
     ctx.shadowBlur = 0;
   }
 
-  // Subtle panel border
   ctx.strokeStyle = '#1e293b';
   ctx.lineWidth = 1.5 * scaleFactor;
   ctx.strokeRect(boxX, boxY, boxW, boxH);
@@ -577,7 +740,6 @@ export async function exportCourtExhibitImage(params: {
   const visibleCount = gridCols * gridRows;
   const activePanels = panels.slice(0, visibleCount);
 
-  // Build render bundles
   const seriesLookup = new Map<string, { study: DicomStudy; series: DicomSeries }>();
   for (const st of studies) {
     for (const ser of st.series) {
@@ -600,7 +762,6 @@ export async function exportCourtExhibitImage(params: {
     });
   }
 
-  // Populate cross-panel scout lines
   for (let i = 0; i < bundles.length; i++) {
     const target = bundles[i];
     if (!target.slice) continue;

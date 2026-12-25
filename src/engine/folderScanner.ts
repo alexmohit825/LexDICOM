@@ -1,4 +1,5 @@
 import dicomParser from 'dicom-parser';
+import { unzipSync } from 'fflate';
 import { DicomSeries, DicomSliceRef, DicomStudy, OrientationPlane } from '../types/dicom';
 
 const HEADER_SCAN_BYTES = 131072; // 128 KB covers metadata preamble + tags without loading pixel bulk
@@ -6,7 +7,7 @@ const HEADER_SCAN_BYTES = 131072; // 128 KB covers metadata preamble + tags with
 const JUNK_EXTENSIONS = new Set([
   '.exe', '.dll', '.inf', '.ini', '.bat', '.cmd', '.msi', '.cab',
   '.html', '.htm', '.js', '.css', '.pdf', '.txt', '.xml', '.xsl',
-  '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.ico', '.db', '.zip',
+  '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.ico', '.db',
 ]);
 
 export interface ScanProgress {
@@ -34,6 +35,10 @@ function shouldSkipByFilename(name: string): boolean {
     if (JUNK_EXTENSIONS.has(ext)) return true;
   }
   return false;
+}
+
+function isZipFilename(name: string): boolean {
+  return name.toLowerCase().endsWith('.zip');
 }
 
 function parseNumberList(raw: string | undefined): number[] {
@@ -110,8 +115,68 @@ function hasDicomSignature(bytes: Uint8Array): { isDicom: boolean; implicitNoPre
   return { isDicom: false, implicitNoPreamble: false };
 }
 
+/**
+ * Transparently expands any PowerShare / Ambra / LifeImage / Hospital CD `.zip` archives
+ * into virtual CandidateFileEntry items (skipping non-DICOM junk inside the archive).
+ */
+async function expandZipCandidates(
+  candidates: CandidateFileEntry[],
+  onProgress?: (p: ScanProgress) => void
+): Promise<CandidateFileEntry[]> {
+  const expanded: CandidateFileEntry[] = [];
+  for (const entry of candidates) {
+    if (!isZipFilename(entry.name)) {
+      expanded.push(entry);
+      continue;
+    }
+
+    try {
+      onProgress?.({
+        scannedFiles: 0,
+        totalCandidateFiles: candidates.length,
+        validDicomSlices: 0,
+        skippedJunkFiles: 0,
+        currentPath: `Extracting ZIP archive: ${entry.relativePath}…`,
+      });
+      const zipFile = await entry.getFile();
+      const zipBytes = new Uint8Array(await zipFile.arrayBuffer());
+      const unzipped = unzipSync(zipBytes, {
+        filter: (file) => {
+          if (file.name.endsWith('/')) return false;
+          const base = file.name.split('/').pop() || file.name;
+          if (base.startsWith('._') || file.name.includes('__MACOSX/')) return false;
+          return !shouldSkipByFilename(base);
+        },
+      });
+
+      for (const [innerPath, innerBytes] of Object.entries(unzipped)) {
+        if (!innerBytes || innerBytes.byteLength < 140) continue;
+        const baseName = innerPath.split('/').pop() || innerPath;
+        const fullRel = `${entry.relativePath}/${innerPath}`;
+        // Copy into standalone ArrayBuffer so Blob/File holds exact slice cleanly
+        const owned = new Uint8Array(innerBytes.byteLength);
+        owned.set(innerBytes);
+        let cachedFile: File | null = null;
+        expanded.push({
+          name: baseName,
+          relativePath: fullRel,
+          getFile: async () => {
+            if (!cachedFile) {
+              cachedFile = new File([owned.buffer], baseName, { type: 'application/dicom' });
+            }
+            return cachedFile;
+          },
+        });
+      }
+    } catch {
+      // Malformed or encrypted ZIP — skip non-fatally
+    }
+  }
+  return expanded;
+}
+
 async function parseCandidateHeader(entry: CandidateFileEntry): Promise<{
-  slice: DicomSliceRef;
+  slices: DicomSliceRef[];
   studyMeta: Omit<DicomStudy, 'series'>;
   seriesMeta: Omit<DicomSeries, 'slices' | 'isMprCapable' | 'thumbnailDataUrl'>;
 } | null> {
@@ -136,7 +201,6 @@ async function parseCandidateHeader(entry: CandidateFileEntry): Promise<{
     // Stop parsing right before PixelData (7FE0,0010) so partial 128 KB slice never throws
     dataSet = dicomParser.parseDicom(byteArray, { untilTag: 'x7fe00010' });
   } catch (err: unknown) {
-    // dicomParser attaches partial dataSet on error if truncated inside a huge private tag
     const maybeDs = (err as { dataSet?: dicomParser.DataSet })?.dataSet;
     if (!maybeDs) return null;
     dataSet = maybeDs;
@@ -149,6 +213,7 @@ async function parseCandidateHeader(entry: CandidateFileEntry): Promise<{
     return null;
   }
 
+  const numberOfFrames = Math.max(1, dataSet.intString('x00280008') ?? 1);
   const transferSyntaxUID = (dataSet.string('x00020010') ?? '1.2.840.10008.1.2').trim();
   const sopInstanceUID =
     (dataSet.string('x00080018') ?? `${entry.relativePath}-${file.size}`).trim();
@@ -200,7 +265,7 @@ async function parseCandidateHeader(entry: CandidateFileEntry): Promise<{
       : undefined;
 
   const orientationPlane = classifyOrientationPlane(imageOrientationPatient, modality);
-  const normalPosition = computeNormalPosition(
+  const baseNormalPos = computeNormalPosition(
     imagePositionPatient,
     imageOrientationPatient,
     sliceLocation
@@ -238,41 +303,51 @@ async function parseCandidateHeader(entry: CandidateFileEntry): Promise<{
     orientationPlane,
   };
 
-  const slice: DicomSliceRef = {
-    id: `${seriesInstanceUID}::${sopInstanceUID}::${entry.relativePath}`,
-    getFile: entry.getFile,
-    fileName: entry.name,
-    relativePath: entry.relativePath,
-    transferSyntaxUID,
-    sopInstanceUID,
-    studyInstanceUID,
-    seriesInstanceUID,
-    frameOfReferenceUID,
-    instanceNumber,
-    sliceLocation,
-    normalPosition,
-    rows,
-    columns,
-    bitsAllocated,
-    bitsStored,
-    highBit,
-    pixelRepresentation,
-    samplesPerPixel,
-    photometricInterpretation,
-    planarConfiguration,
-    rescaleSlope,
-    rescaleIntercept,
-    windowCenter: defaultWc,
-    windowWidth: defaultWw,
-    pixelSpacing,
-    imagerPixelSpacing,
-    sliceThickness,
-    spacingBetweenSlices,
-    imagePositionPatient,
-    imageOrientationPatient,
-  };
+  // Expand Multi-Frame DICOM (Enhanced MR/CT, DSA, Fluoroscopy, Ultrasound Cine) into individual frames
+  const slices: DicomSliceRef[] = [];
+  const stepZ = spacingBetweenSlices ?? sliceThickness ?? 1;
+  for (let f = 0; f < numberOfFrames; f++) {
+    slices.push({
+      id:
+        numberOfFrames > 1
+          ? `${seriesInstanceUID}::${sopInstanceUID}::f${f}::${entry.relativePath}`
+          : `${seriesInstanceUID}::${sopInstanceUID}::${entry.relativePath}`,
+      getFile: entry.getFile,
+      fileName: numberOfFrames > 1 ? `${entry.name} [F${f + 1}/${numberOfFrames}]` : entry.name,
+      relativePath: entry.relativePath,
+      transferSyntaxUID,
+      sopInstanceUID,
+      studyInstanceUID,
+      seriesInstanceUID,
+      frameOfReferenceUID,
+      frameIndex: f,
+      numberOfFrames,
+      instanceNumber: numberOfFrames > 1 ? f + 1 : instanceNumber,
+      sliceLocation: numberOfFrames > 1 ? sliceLocation + f * stepZ : sliceLocation,
+      normalPosition: numberOfFrames > 1 ? baseNormalPos + f * stepZ : baseNormalPos,
+      rows,
+      columns,
+      bitsAllocated,
+      bitsStored,
+      highBit,
+      pixelRepresentation,
+      samplesPerPixel,
+      photometricInterpretation,
+      planarConfiguration,
+      rescaleSlope,
+      rescaleIntercept,
+      windowCenter: defaultWc,
+      windowWidth: defaultWw,
+      pixelSpacing,
+      imagerPixelSpacing,
+      sliceThickness,
+      spacingBetweenSlices,
+      imagePositionPatient,
+      imageOrientationPatient,
+    });
+  }
 
-  return { slice, studyMeta, seriesMeta };
+  return { slices, studyMeta, seriesMeta };
 }
 
 /** Recursively crawls a FileSystemDirectoryHandle (Chrome/Edge showDirectoryPicker) */
@@ -281,7 +356,6 @@ export async function collectFromDirectoryHandle(
   prefix = ''
 ): Promise<CandidateFileEntry[]> {
   const entries: CandidateFileEntry[] = [];
-  // Iterate directory entries lazily without loading file contents
   const iter = (dirHandle as unknown as {
     values: () => AsyncIterable<FileSystemFileHandle | FileSystemDirectoryHandle>;
   }).values();
@@ -321,7 +395,6 @@ export async function collectFromDataTransfer(items: DataTransferItemList): Prom
       });
     } else if (entry.isDirectory) {
       const dirReader = (entry as FileSystemDirectoryEntry).createReader();
-      // readEntries returns at most 100 entries per call in Chromium; loop until empty
       while (true) {
         const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => {
           dirReader.readEntries(resolve, reject);
@@ -366,15 +439,17 @@ export function collectFromFileList(files: FileList | File[]): CandidateFileEntr
   }));
 }
 
-/** Indexes chaotic DICOM folders with bounded concurrency & sorts chronologically */
+/** Indexes chaotic DICOM folders + ZIP archives with bounded concurrency & chronological sorting */
 export async function indexDicomEntries(
-  candidates: CandidateFileEntry[],
+  rawCandidates: CandidateFileEntry[],
   existingStudies: DicomStudy[],
   onProgress?: (p: ScanProgress) => void
 ): Promise<DicomStudy[]> {
+  const candidates = await expandZipCandidates(rawCandidates, onProgress);
+
   const studyMap = new Map<string, DicomStudy>();
   const seriesMap = new Map<string, DicomSeries>();
-  const seenSopIds = new Set<string>();
+  const seenFrameKeys = new Set<string>();
 
   for (const st of existingStudies) {
     studyMap.set(st.studyInstanceUID, {
@@ -383,7 +458,9 @@ export async function indexDicomEntries(
     });
     for (const ser of studyMap.get(st.studyInstanceUID)!.series) {
       seriesMap.set(ser.seriesInstanceUID, ser);
-      for (const sl of ser.slices) seenSopIds.add(sl.sopInstanceUID);
+      for (const sl of ser.slices) {
+        seenFrameKeys.add(`${sl.sopInstanceUID}::f${sl.frameIndex ?? 0}`);
+      }
     }
   }
 
@@ -398,20 +475,15 @@ export async function indexDicomEntries(
     for (let j = 0; j < results.length; j++) {
       scannedFiles++;
       const parsed = results[j];
-      if (!parsed) {
+      if (!parsed || parsed.slices.length === 0) {
         skippedJunkFiles++;
         continue;
       }
-      if (seenSopIds.has(parsed.slice.sopInstanceUID)) {
-        continue;
-      }
-      seenSopIds.add(parsed.slice.sopInstanceUID);
-      validDicomSlices++;
 
       let study = studyMap.get(parsed.studyMeta.studyInstanceUID);
       if (!study) {
         study = { ...parsed.studyMeta, series: [] };
-        studyMap.set(study.studyInstanceUID, study);
+        studyMap.set(parsed.studyMeta.studyInstanceUID, study);
       }
 
       let series = seriesMap.get(parsed.seriesMeta.seriesInstanceUID);
@@ -421,10 +493,17 @@ export async function indexDicomEntries(
           slices: [],
           isMprCapable: false,
         };
-        seriesMap.set(series.seriesInstanceUID, series);
+        seriesMap.set(parsed.seriesMeta.seriesInstanceUID, series);
         study.series.push(series);
       }
-      series.slices.push(parsed.slice);
+
+      for (const sl of parsed.slices) {
+        const dedupKey = `${sl.sopInstanceUID}::f${sl.frameIndex ?? 0}`;
+        if (seenFrameKeys.has(dedupKey)) continue;
+        seenFrameKeys.add(dedupKey);
+        validDicomSlices++;
+        series.slices.push(sl);
+      }
     }
 
     if (onProgress) {

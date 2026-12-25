@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, Shield, Sparkles } from 'lucide-react';
 import {
   DicomSeries,
+  DicomSliceRef,
   DicomStudy,
   ExhibitConfig,
   GridLayout,
   MouseButtonBindings,
+  Point2D,
   SchwabStepKey,
   ToolMode,
   ViewportState,
@@ -24,14 +26,25 @@ import {
   generateSeriesThumbnail,
   getCacheStats,
 } from './engine/dicomDecoder';
-import { computeScoutIntersectionLine, findSynchronizedSliceIndex } from './engine/scoutGeometry';
+import {
+  computeScoutIntersectionLine,
+  findClosestSliceTo3DPoint,
+  findSynchronizedSliceIndex,
+  Vec3,
+} from './engine/scoutGeometry';
 import { exportCourtExhibitImage } from './engine/exhibitExporter';
 import { buildSampleLegalCaseEntries } from './engine/sampleCaseGenerator';
-import { TopToolbar } from './components/TopToolbar';
+import {
+  downloadLexCaseSession,
+  parseLexCaseSession,
+  serializeLexCaseSession,
+} from './engine/sessionSerializer';
+import { TopToolbar, WL_PRESETS } from './components/TopToolbar';
 import { SeriesRail } from './components/SeriesRail';
 import { ViewportPanel } from './components/ViewportPanel';
 import { SrsSchwabDrawer } from './components/SrsSchwabDrawer';
 import { MprModal } from './components/MprModal';
+import { DicomTagsModal } from './components/DicomTagsModal';
 
 const MAX_PANELS = 6;
 
@@ -46,6 +59,9 @@ function createEmptyPanel(panelIndex: number): ViewportState {
     zoom: 1,
     panX: 0,
     panY: 0,
+    rotation: 0,
+    flipH: false,
+    flipV: false,
     invert: false,
     exhibitBanner: '',
     annotations: [],
@@ -103,14 +119,19 @@ export const App: React.FC = () => {
   const [schwabOpen, setSchwabOpen] = useState(false);
   const [activeSchwabStep, setActiveSchwabStep] = useState<SchwabStepKey | null>(null);
 
-  // 2D Orthogonal MPR Modal
+  // 3D Oblique MPR / MIP Modal & DICOM Tag Inspector Modal
   const [mprSeries, setMprSeries] = useState<DicomSeries | null>(null);
+  const [tagsSlice, setTagsSlice] = useState<DicomSliceRef | null>(null);
+
+  // Brief 3D Cursor reticle highlights per panel when jumping via Alt+Click / 3D Cursor
+  const [cursor3dReticles, setCursor3dReticles] = useState<Record<number, Point2D>>({});
+  const reticleTimerRef = useRef<number | null>(null);
 
   // Folder scanning & telemetry state
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [statusMessage, setStatusMessage] = useState(
-    'Ready — 100% Local Execution (Zero Patient Data Leaves This PC)'
+    'Ready — 100% Local Execution (Folders, Multi-Frame DICOM & .ZIP Supported)'
   );
   const [hoverTelemetry, setHoverTelemetry] = useState('');
   const [dragOverlayActive, setDragOverlayActive] = useState(false);
@@ -119,6 +140,7 @@ export const App: React.FC = () => {
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionInputRef = useRef<HTMLInputElement | null>(null);
 
   const gridDims = useMemo(() => {
     if (gridLayout === '1x1') return { cols: 1, rows: 1, count: 1 };
@@ -137,7 +159,6 @@ export const App: React.FC = () => {
     return map;
   }, [studies]);
 
-  // Capture PWA Install prompt for 1-click Taskbar/Desktop installation across PCs
   useEffect(() => {
     const handler = (e: Event) => {
       e.preventDefault();
@@ -199,10 +220,9 @@ export const App: React.FC = () => {
           0
         );
         setStatusMessage(
-          `Indexed ${merged.length} chronological stud${merged.length === 1 ? 'y' : 'ies'} (${totalSlices} DICOM slices)`
+          `Indexed ${merged.length} chronological stud${merged.length === 1 ? 'y' : 'ies'} (${totalSlices} DICOM frames)`
         );
 
-        // Auto-hang initial series intelligently into empty panels
         if (merged.length >= 2 && merged[0].series[0] && merged[1].series[0]) {
           setGridLayout('1x2');
           setPanels((prev) => {
@@ -326,6 +346,12 @@ export const App: React.FC = () => {
     [seriesLookup]
   );
 
+  const handleUpdatePanel = useCallback((panelIndex: number, patch: Partial<ViewportState>) => {
+    setPanels((prev) =>
+      prev.map((item, idx) => (idx === panelIndex ? { ...item, ...patch } : item))
+    );
+  }, []);
+
   const stepPanelSlice = useCallback(
     (panelIndex: number, delta: number) => {
       setPanels((prev) => {
@@ -364,6 +390,73 @@ export const App: React.FC = () => {
     [gridDims.count, seriesLookup, syncEnabled]
   );
 
+  const handleToggleMaximize = useCallback((panelIndex: number) => {
+    setActivePanelIdx(panelIndex);
+    setMaximizedPanelIdx((cur) => (cur === panelIndex ? null : panelIndex));
+  }, []);
+
+  const handleCloseOrClearPanel = useCallback(
+    (panelIndex: number, clearAnnotationsOnly: boolean) => {
+      setPanels((prev) => {
+        const target = prev[panelIndex];
+        if (!clearAnnotationsOnly && target?.seriesInstanceUID) {
+          evictSeriesFromCache(target.seriesInstanceUID);
+        }
+        return prev.map((item, idx) => {
+          if (idx !== panelIndex) return item;
+          return clearAnnotationsOnly
+            ? { ...item, annotations: [], schwabLandmarks: {} }
+            : createEmptyPanel(idx);
+        });
+      });
+    },
+    []
+  );
+
+  const handleAdvanceSchwabStep = useCallback((placedKey: SchwabStepKey) => {
+    const idx = SCHWAB_SEQUENCE.indexOf(placedKey);
+    if (idx >= 0 && idx + 1 < SCHWAB_SEQUENCE.length) {
+      setActiveSchwabStep(SCHWAB_SEQUENCE[idx + 1]);
+    } else {
+      setActiveSchwabStep(null);
+    }
+  }, []);
+
+  /** RadiAnt 3D Cursor Click-to-Jump across all visible panels in same FrameOfReference */
+  const handleJump3DCursor = useCallback(
+    (pt3D: Vec3, frameOfRef: string, sourcePanelIdx: number) => {
+      const newReticles: Record<number, Point2D> = {};
+      let jumpedCount = 0;
+
+      setPanels((prev) =>
+        prev.map((p, idx) => {
+          if (idx === sourcePanelIdx || idx >= gridDims.count || !p.seriesInstanceUID) return p;
+          const tgtFound = seriesLookup.get(p.seriesInstanceUID);
+          if (!tgtFound) return p;
+          const match = findClosestSliceTo3DPoint(pt3D, frameOfRef, tgtFound.series);
+          if (!match) return p;
+          jumpedCount++;
+          if (match.projectedPoint) {
+            newReticles[idx] = match.projectedPoint;
+          }
+          return { ...p, sliceIndex: match.sliceIndex };
+        })
+      );
+
+      if (Object.keys(newReticles).length > 0) {
+        setCursor3dReticles(newReticles);
+        if (reticleTimerRef.current) window.clearTimeout(reticleTimerRef.current);
+        reticleTimerRef.current = window.setTimeout(() => setCursor3dReticles({}), 1800);
+        setStatusMessage(
+          `3D Cursor synced ${jumpedCount} linked panel${jumpedCount === 1 ? '' : 's'} to LPS (${pt3D.map((v) => v.toFixed(1)).join(', ')} mm)`
+        );
+      } else {
+        setStatusMessage('3D Cursor: No linked series sharing the same FrameOfReferenceUID in visible grid.');
+      }
+    },
+    [gridDims.count, seriesLookup]
+  );
+
   // Cine Playback Timer
   useEffect(() => {
     if (!cinePlaying) return;
@@ -380,9 +473,18 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [activePanelIdx, cinePlaying, seriesLookup]);
 
-  // RadiAnt Keyboard Shortcuts (including Tab maximize cycling!)
+  const activePanel = panels[activePanelIdx] ?? panels[0];
+  const activeFound = activePanel?.seriesInstanceUID
+    ? seriesLookup.get(activePanel.seriesInstanceUID)
+    : undefined;
+  const activeSlice = activeFound
+    ? activeFound.series.slices[activePanel.sliceIndex] ?? null
+    : null;
+
+  // RadiAnt Keyboard Shortcuts (1-6 instant presets, H/V flip, Shift+R rotate, T tags, Tab maximize)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (mprSeries || tagsSlice) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -398,6 +500,17 @@ export const App: React.FC = () => {
         return;
       }
 
+      // RadiAnt 0-6 instant W/L presets
+      const wlPreset = WL_PRESETS.find((p) => p.key === e.key);
+      if (wlPreset) {
+        setPanels((prev) =>
+          prev.map((p, idx) =>
+            idx === activePanelIdx ? { ...p, windowCenter: wlPreset.wc, windowWidth: wlPreset.ww } : p
+          )
+        );
+        return;
+      }
+
       const k = e.key.toLowerCase();
       if (k === 'b') setBindings((b) => ({ ...b, left: 'stackScroll' }));
       else if (k === 'w') setBindings((b) => ({ ...b, left: 'windowLevel' }));
@@ -406,15 +519,41 @@ export const App: React.FC = () => {
       else if (k === 'l') setBindings((b) => ({ ...b, left: 'length' }));
       else if (k === 'c') setBindings((b) => ({ ...b, left: 'cobb' }));
       else if (k === 'a') setShowTextOverlay((v) => !v);
-      else if (k === 'i') {
+      else if (k === 't' && activeSlice) setTagsSlice(activeSlice);
+      else if (k === 'h') {
+        setPanels((prev) =>
+          prev.map((p, idx) => (idx === activePanelIdx ? { ...p, flipH: !p.flipH } : p))
+        );
+      } else if (k === 'v') {
+        setPanels((prev) =>
+          prev.map((p, idx) => (idx === activePanelIdx ? { ...p, flipV: !p.flipV } : p))
+        );
+      } else if (k === 'i') {
         setPanels((prev) =>
           prev.map((p, idx) => (idx === activePanelIdx ? { ...p, invert: !p.invert } : p))
+        );
+      } else if (k === 'r' && e.shiftKey) {
+        setPanels((prev) =>
+          prev.map((p, idx) =>
+            idx === activePanelIdx ? { ...p, rotation: ((p.rotation || 0) + 90) % 360 } : p
+          )
         );
       } else if (k === 'r') {
         setPanels((prev) =>
           prev.map((p, idx) =>
             idx === activePanelIdx
-              ? { ...p, zoom: 1, panX: 0, panY: 0, invert: false, windowCenter: -99999, windowWidth: -99999 }
+              ? {
+                  ...p,
+                  zoom: 1,
+                  panX: 0,
+                  panY: 0,
+                  rotation: 0,
+                  flipH: false,
+                  flipV: false,
+                  invert: false,
+                  windowCenter: -99999,
+                  windowWidth: -99999,
+                }
               : p
           )
         );
@@ -434,15 +573,61 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activePanelIdx, gridDims.count, maximizedPanelIdx, stepPanelSlice]);
+  }, [activePanelIdx, activeSlice, gridDims.count, maximizedPanelIdx, mprSeries, stepPanelSlice, tagsSlice]);
 
-  const activePanel = panels[activePanelIdx] ?? panels[0];
-  const activeFound = activePanel?.seriesInstanceUID
-    ? seriesLookup.get(activePanel.seriesInstanceUID)
-    : undefined;
-  const activeSlice = activeFound
-    ? activeFound.series.slices[activePanel.sliceIndex] ?? null
-    : null;
+  const handleSaveSession = () => {
+    const json = serializeLexCaseSession({
+      gridLayout,
+      syncEnabled,
+      showTextOverlay,
+      exhibit,
+      panels,
+    });
+    const filename = downloadLexCaseSession(json, exhibit.exhibitTitle || exhibit.caseCaption);
+    setStatusMessage(`Saved case session to ${filename}`);
+  };
+
+  const handleRestoreSessionFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const session = parseLexCaseSession(text);
+      setGridLayout(session.gridLayout);
+      setSyncEnabled(session.syncEnabled);
+      setShowTextOverlay(session.showTextOverlay);
+      setExhibit(session.exhibit);
+      setMaximizedPanelIdx(null);
+
+      let matched = 0;
+      let missing = 0;
+      setPanels(() => {
+        const next = Array.from({ length: MAX_PANELS }, (_, i) => createEmptyPanel(i));
+        for (let i = 0; i < Math.min(MAX_PANELS, session.panels.length); i++) {
+          const sp = session.panels[i];
+          if (!sp.seriesInstanceUID) continue;
+          const found = seriesLookup.get(sp.seriesInstanceUID);
+          if (found) {
+            matched++;
+            next[i] = {
+              ...sp,
+              panelIndex: i,
+              sliceIndex: Math.min(found.series.slices.length - 1, Math.max(0, sp.sliceIndex)),
+            };
+          } else {
+            missing++;
+          }
+        }
+        return next;
+      });
+
+      setStatusMessage(
+        missing > 0
+          ? `Restored ${matched} panel(s) from ${file.name} (${missing} panel(s) referenced studies not currently loaded — open their DICOM folder first).`
+          : `Restored full case session from ${file.name} (${matched} panel${matched === 1 ? '' : 's'}).`
+      );
+    } catch (err: unknown) {
+      setStatusMessage(`Session load error: ${err instanceof Error ? err.message : 'Invalid file'}`);
+    }
+  };
 
   const visiblePanels =
     maximizedPanelIdx !== null
@@ -467,11 +652,16 @@ export const App: React.FC = () => {
         setDragOverlayActive(false);
         if (e.dataTransfer.types.includes('application/x-lexdicom-series')) return;
         e.preventDefault();
+        const droppedFiles = Array.from(e.dataTransfer.files || []);
+        if (droppedFiles.length === 1 && droppedFiles[0].name.toLowerCase().endsWith('.lexcase.json')) {
+          await handleRestoreSessionFile(droppedFiles[0]);
+          return;
+        }
         const candidates = await collectFromDataTransfer(e.dataTransfer.items);
         await ingestCandidates(candidates);
       }}
     >
-      {/* Hidden Folder & File Fallback Inputs */}
+      {/* Hidden Folder, File/ZIP, and Session Inputs */}
       <input
         ref={folderInputRef}
         type="file"
@@ -490,11 +680,23 @@ export const App: React.FC = () => {
         ref={filesInputRef}
         type="file"
         multiple
+        accept=".dcm,.dicom,.zip,*/*"
         style={{ display: 'none' }}
         onChange={async (e) => {
           if (e.target.files && e.target.files.length > 0) {
             await ingestCandidates(collectFromFileList(e.target.files));
           }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={sessionInputRef}
+        type="file"
+        accept=".json,.lexcase.json"
+        style={{ display: 'none' }}
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          if (f) await handleRestoreSessionFile(f);
           e.target.value = '';
         }}
       />
@@ -534,6 +736,32 @@ export const App: React.FC = () => {
             prev.map((p, idx) => (idx === activePanelIdx ? { ...p, invert: !p.invert } : p))
           );
         }}
+        onRotate90={() => {
+          setPanels((prev) =>
+            prev.map((p, idx) =>
+              idx === activePanelIdx ? { ...p, rotation: ((p.rotation || 0) + 90) % 360 } : p
+            )
+          );
+        }}
+        onFlipH={() => {
+          setPanels((prev) =>
+            prev.map((p, idx) => (idx === activePanelIdx ? { ...p, flipH: !p.flipH } : p))
+          );
+        }}
+        onFlipV={() => {
+          setPanels((prev) =>
+            prev.map((p, idx) => (idx === activePanelIdx ? { ...p, flipV: !p.flipV } : p))
+          );
+        }}
+        onToggleActualSize={() => {
+          setPanels((prev) =>
+            prev.map((p, idx) =>
+              idx === activePanelIdx
+                ? { ...p, zoom: Math.abs(p.zoom - 1) < 0.05 ? 2.0 : 1.0, panX: 0, panY: 0 }
+                : p
+            )
+          );
+        }}
         onResetViewport={() => {
           setPanels((prev) =>
             prev.map((p, idx) =>
@@ -543,6 +771,9 @@ export const App: React.FC = () => {
                     zoom: 1,
                     panX: 0,
                     panY: 0,
+                    rotation: 0,
+                    flipH: false,
+                    flipV: false,
                     invert: false,
                     windowCenter: -99999,
                     windowWidth: -99999,
@@ -557,6 +788,12 @@ export const App: React.FC = () => {
           }
         }}
         canOpenMpr={Boolean(activeFound?.series.isMprCapable)}
+        onOpenTags={() => {
+          if (activeSlice) setTagsSlice(activeSlice);
+        }}
+        canOpenTags={Boolean(activeSlice)}
+        onSaveSession={handleSaveSession}
+        onLoadSession={() => sessionInputRef.current?.click()}
         exhibit={exhibit}
         onChangeExhibit={(patch) => setExhibit((prev) => ({ ...prev, ...patch }))}
         onExportExhibit={async (format) => {
@@ -608,7 +845,6 @@ export const App: React.FC = () => {
             const first = studies[0];
             const firstSeries = first.series[0];
             if (!firstSeries) return;
-            // Match same modality & orientation plane across latest comparable study (e.g. MR SAG 2022 vs MR SAG 2024)
             let targetStudy = studies[studies.length - 1];
             let targetSeries = targetStudy.series[0];
             for (let i = studies.length - 1; i >= 1; i--) {
@@ -651,9 +887,10 @@ export const App: React.FC = () => {
                 </div>
                 <h1>LexDICOM Medicolegal Workstation</h1>
                 <p>
-                  Point to any unsorted legal-firm DICOM folder or hospital CD dump. LexDICOM
-                  recursively crawls subfolders, sniffs extensionless DICOM headers, decodes lossless
-                  hospital codecs, sorts studies chronologically, and exports courtroom-ready exhibits.
+                  Drop any unsorted legal-firm DICOM folder, hospital CD dump, or PowerShare/Ambra{' '}
+                  <strong>.ZIP archive</strong>. LexDICOM decodes single &amp; multi-frame DICOMs,
+                  delivers RadiAnt-grade Oblique MPR/MIP slabs, 3D cursor localization, and exports
+                  4K courtroom-ready exhibits.
                 </p>
                 <div className="hero-actions">
                   <button type="button" className="hero-btn primary" onClick={handleOpenFolder}>
@@ -670,11 +907,13 @@ export const App: React.FC = () => {
                   </button>
                 </div>
                 <div className="hero-shortcuts">
-                  <span><strong>Left/Middle/Right-Click</strong> toolbar tools to customize mouse buttons</span>
+                  <span><strong>Keys 1–6</strong> instant W/L presets</span>
                   <span>·</span>
-                  <span><strong>Tab</strong> cycles maximized panels</span>
+                  <span><strong>Alt+Click</strong> 3D Cursor Jump</span>
                   <span>·</span>
-                  <span><strong>Exhibit Mode</strong> scrubs PHI & exports 4K plates</span>
+                  <span><strong>Shift+R / H / V</strong> Rotate &amp; Flip</span>
+                  <span>·</span>
+                  <span><strong>Tab</strong> maximize cycle</span>
                 </div>
               </div>
             </div>
@@ -683,7 +922,6 @@ export const App: React.FC = () => {
               const found = p.seriesInstanceUID ? seriesLookup.get(p.seriesInstanceUID) : undefined;
               const sl = found ? found.series.slices[p.sliceIndex] ?? null : null;
 
-              // Compute 3D Sagittal <-> Axial Scout Reference Lines from all other visible panels
               const scoutLines: { p1: { x: number; y: number }; p2: { x: number; y: number }; label: string }[] = [];
               if (sl && exhibit.showScoutLines) {
                 for (const other of panels.slice(0, gridDims.count)) {
@@ -712,62 +950,27 @@ export const App: React.FC = () => {
                   series={found?.series ?? null}
                   slice={sl}
                   scoutLines={scoutLines}
+                  cursor3dPoint={cursor3dReticles[p.panelIndex] ?? null}
                   bindings={bindings}
                   exhibit={exhibit}
                   showTextOverlay={showTextOverlay}
                   activeSchwabStep={p.panelIndex === activePanelIdx ? activeSchwabStep : null}
-                  onActivatePanel={() => setActivePanelIdx(p.panelIndex)}
-                  onUpdatePanel={(patch) => {
-                    setPanels((prev) =>
-                      prev.map((item, idx) =>
-                        idx === p.panelIndex ? { ...item, ...patch } : item
-                      )
-                    );
-                  }}
-                  onStepSlice={(delta) => stepPanelSlice(p.panelIndex, delta)}
-                  onToggleMaximize={() => {
-                    setActivePanelIdx(p.panelIndex);
-                    setMaximizedPanelIdx((cur) => (cur === p.panelIndex ? null : p.panelIndex));
-                  }}
-                  onCloseOrClearPanel={(clearAnnotationsOnly) => {
-                    if (clearAnnotationsOnly) {
-                      setPanels((prev) =>
-                        prev.map((item, idx) =>
-                          idx === p.panelIndex
-                            ? { ...item, annotations: [], schwabLandmarks: {} }
-                            : item
-                        )
-                      );
-                    } else {
-                      if (p.seriesInstanceUID) {
-                        evictSeriesFromCache(p.seriesInstanceUID);
-                      }
-                      setPanels((prev) =>
-                        prev.map((item, idx) =>
-                          idx === p.panelIndex ? createEmptyPanel(idx) : item
-                        )
-                      );
-                    }
-                  }}
-                  onDropSeries={(studyUID, seriesUID) =>
-                    hangSeriesInPanel(p.panelIndex, studyUID, seriesUID)
-                  }
-                  onAdvanceSchwabStep={(placedKey) => {
-                    const idx = SCHWAB_SEQUENCE.indexOf(placedKey);
-                    if (idx >= 0 && idx + 1 < SCHWAB_SEQUENCE.length) {
-                      setActiveSchwabStep(SCHWAB_SEQUENCE[idx + 1]);
-                    } else {
-                      setActiveSchwabStep(null);
-                    }
-                  }}
+                  onActivatePanel={setActivePanelIdx}
+                  onUpdatePanel={handleUpdatePanel}
+                  onStepSlice={stepPanelSlice}
+                  onToggleMaximize={handleToggleMaximize}
+                  onCloseOrClearPanel={handleCloseOrClearPanel}
+                  onDropSeries={hangSeriesInPanel}
+                  onAdvanceSchwabStep={handleAdvanceSchwabStep}
                   onHoverPixelValue={setHoverTelemetry}
+                  onJump3DCursor={handleJump3DCursor}
                 />
               );
             })
           )}
         </section>
 
-        {/* On-Demand SRS-Schwab Spinopelvic Drawer (Zero Screen Clutter Unless Toggled) */}
+        {/* On-Demand SRS-Schwab Spinopelvic Drawer */}
         <SrsSchwabDrawer
           open={schwabOpen}
           onClose={() => {
@@ -813,14 +1016,14 @@ export const App: React.FC = () => {
         </div>
       </footer>
 
-      {/* Folder Ingestion Progress Modal */}
+      {/* Folder / ZIP Ingestion Progress Modal */}
       {isScanning && scanProgress && (
         <div className="scan-overlay">
           <div className="scan-modal">
-            <h3>Scanning Legal DICOM Directory…</h3>
+            <h3>Scanning Legal DICOM Archive…</h3>
             <p>
               Checked {scanProgress.scannedFiles} / {scanProgress.totalCandidateFiles} files ·{' '}
-              <strong>{scanProgress.validDicomSlices} valid DICOM slices</strong> (skipped{' '}
+              <strong>{scanProgress.validDicomSlices} valid DICOM frames</strong> (skipped{' '}
               {scanProgress.skippedJunkFiles} non-DICOM files)
             </p>
             <div className="scan-bar-bg">
@@ -842,13 +1045,14 @@ export const App: React.FC = () => {
         <div className="drop-zone-overlay">
           <div className="drop-card">
             <FolderOpen size={36} />
-            <h2>Drop Unsorted DICOM Folder or Files Anywhere</h2>
-            <p>Automatic recursive binary sniffing & chronological sorting</p>
+            <h2>Drop DICOM Folder, .ZIP Archive, or .lexcase.json</h2>
+            <p>Automatic ZIP unpacking, multi-frame decoding &amp; chronological sorting</p>
           </div>
         </div>
       )}
 
       <MprModal series={mprSeries} onClose={() => setMprSeries(null)} />
+      <DicomTagsModal slice={tagsSlice} onClose={() => setTagsSlice(null)} />
     </div>
   );
 };
