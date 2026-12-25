@@ -295,11 +295,12 @@ export function renderObliqueMprPlane(
   const duVox = toVoxelDelta(scale3(u, mmPerPixel));
   const dvVox = toVoxelDelta(scale3(v, mmPerPixel));
 
-  // Slab stepping along plane normal `n`
+  // Slab stepping along plane normal `n` (always odd sample count so center plane offset=0 is always sampled!)
   const useSlab = projectionMode !== 'MPR' && slabThicknessMm > 0.5;
   const minVoxelSp = Math.min(spacingX, spacingY, spacingZ);
   const rawSteps = useSlab ? Math.max(3, Math.ceil(slabThicknessMm / Math.max(0.6, minVoxelSp))) : 1;
-  const numSlabSteps = Math.min(25, rawSteps);
+  const oddSteps = useSlab ? (rawSteps % 2 === 0 ? rawSteps + 1 : rawSteps) : 1;
+  const numSlabSteps = Math.min(25, oddSteps);
   const slabStepMm = numSlabSteps > 1 ? slabThicknessMm / (numSlabSteps - 1) : 0;
   const dnVox = toVoxelDelta(scale3(n, slabStepMm));
   const halfSteps = (numSlabSteps - 1) * 0.5;
